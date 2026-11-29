@@ -10091,6 +10091,7 @@ case "$1 $2" in
         exit 0
         ;;
       "fork-opened-during-implementation:pr list --head issue-42 --state all --json "* \
+      | "fork-unresolved-ref:pr list --head issue-42 --state all --json "* \
       | "fork-opened-during-retry:pr list --head issue-42 --state all --json "*)
         printf '%s\n' '[{"number":70,"state":"CLOSED"}]'
         exit 0
@@ -10217,10 +10218,12 @@ case "$1 $2" in
         if [ "${SPAR_CODE_MODE:-}" != fork-closed-and-open ] && [ ! -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
           into=
         fi
-        if [ -n "$into" ]; then
-          printf '{"parent":"example/project","open":{"number":71,"repository":{"nameWithOwner":"%s"}}}\n' "$into"
+        if [ "${SPAR_CODE_MODE:-}" = fork-unresolved-ref ] && [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
+          printf '%s\n' '{"parent":"example/project","resolved":false,"open":null}'
+        elif [ -n "$into" ]; then
+          printf '{"parent":"example/project","resolved":true,"open":{"number":71,"repository":{"nameWithOwner":"%s"}}}\n' "$into"
         else
-          printf '%s\n' '{"parent":"example/project","open":null}'
+          printf '%s\n' '{"parent":"example/project","resolved":true,"open":null}'
         fi
         exit 0
         ;;
@@ -10266,7 +10269,8 @@ case "$*" in
     touch "$SPAR_CODE_DIR/implemented"
     case "${SPAR_CODE_MODE:-}" in
       opened-during-implementation|publish-lookup-failure|crowded-out \
-      | fork-opened-during-implementation | fork-opened-in-fork | fork-opened-in-sibling)
+      | fork-opened-during-implementation | fork-opened-in-fork | fork-opened-in-sibling \
+      | fork-unresolved-ref)
         touch "$SPAR_CODE_DIR/pr-71-opened" ;;
     esac
     printf 'CSV export\n' > export.txt
@@ -10985,6 +10989,50 @@ fn an_open_pull_request_on_the_fork_past_the_closed_ones_listed_is_not_published
         "{said}"
     );
     assert_fork_pr_kept(&test, &fork, "#71", &before, &said);
+}
+
+/// As above, but by publishing GitHub no longer resolves the fork's ref, so
+/// its empty list of open pull requests cannot rule #71 out.
+#[cfg(unix)]
+#[test]
+fn a_fork_ref_github_does_not_resolve_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = test.publish_issue_branch();
+    git(
+        &test.fx.work,
+        &["push", "-q", "origin", "--delete", "issue-42"],
+    );
+    let fork = test.deny_origin_with_fork(&before);
+
+    let (ok, out, err) = test.run_issue(&[], "fork-unresolved-ref");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(
+        said.contains(
+            "could not check whether a pull request is open from issue-42 on the fork \
+             someone/project: GitHub did not find the branch"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("The work is kept on the local branch issue-42"),
+        "{said}"
+    );
+    let calls = test.log("gh.log");
+    assert!(!calls.contains("pr create"), "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert_eq!(
+        before,
+        git(&fork, &["rev-parse", "issue-42"]).trim(),
+        "{said}"
+    );
+    assert_eq!(
+        "CSV export\n",
+        git(&test.fx.work, &["show", "issue-42:export.txt"]),
+        "{said}"
+    );
 }
 
 /// The first push to the fork fails with a 502, and #71 opens from the fork's

@@ -2480,7 +2480,9 @@ impl Repo {
     ///
     /// Asked of the fork's ref rather than with `gh pr list --head`, which
     /// sees only one repository's pull requests and matches a branch of that
-    /// name on any fork.
+    /// name on any fork. Every caller has just seen the branch on the fork, so
+    /// a ref GitHub does not resolve is refused: its empty pull request list
+    /// says nothing.
     fn refuse_open_fork_pr(
         &self,
         fork: &Fork,
@@ -2505,7 +2507,7 @@ impl Repo {
              associatedPullRequests(states: OPEN, first: 1) { nodes { number repository { \
              nameWithOwner } } } } } }",
             "--jq",
-            ".data.repository | {parent: .parent.nameWithOwner, open: \
+            ".data.repository | {parent: .parent.nameWithOwner, resolved: (.ref != null), open: \
              .ref.associatedPullRequests.nodes[0]}",
         ]);
         let Some(text) = self.pr_lookup(listed, &shown)? else {
@@ -2513,6 +2515,12 @@ impl Repo {
         };
         let found = serde_json::from_str::<Value>(text.trim())
             .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
+        if found["resolved"].as_bool() != Some(true) {
+            bail!(
+                "could not check whether a pull request is open from {shown}: GitHub did not find \
+                 the branch. Refusing to force push over one that may be."
+            );
+        }
         let Some(n) = found["open"]["number"].as_i64() else {
             return Ok(());
         };

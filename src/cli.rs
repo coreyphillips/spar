@@ -1771,7 +1771,9 @@ fn issues_covered_by(repo: &Repo, prs: &[i64]) -> BTreeMap<i64, i64> {
         match repo.pr_view(*number) {
             Ok(view) => {
                 for issue in &view.closing_issues_references {
-                    covered.insert(issue.number, *number);
+                    if issue.is_in_repository_of(&view.url) {
+                        covered.insert(issue.number, *number);
+                    }
                 }
             }
             Err(e) => logwarn!(

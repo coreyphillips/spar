@@ -10125,6 +10125,7 @@ case "$1 $2" in
       | "publish-lookup-failure:pr list --head issue-42 --state open --json "* \
       | "opened-during-fetch:pr list --head issue-42 --state open --json "* \
       | "opened-during-retry:pr list --head issue-42 --state open --json "* \
+      | "opened-after-publish:pr list --head issue-42 --state open --json "* \
       | "crowded-out:pr list --head issue-42 --state open --json "*)
         if [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
           printf '%s\n' '[{"number":71,"url":"https://github.com/example/project/pull/71","title":"Older export","baseRefName":"feat/old"}]'
@@ -10622,6 +10623,43 @@ fn a_pull_request_opened_before_a_push_is_retried_is_not_published_over() {
     assert!(said.contains("pull request #71 is open from it"), "{said}");
     assert!(!test.log("gh.log").contains("pr create"), "{said}");
     assert_eq!(before, test.origin_issue_branch(), "{said}");
+}
+
+/// #71 opens from `issue-42` into `feat/old` as soon as the push lands, after
+/// every lookup that came before it.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_into_another_base_found_after_publishing_is_not_reviewed_or_merged() {
+    let test = CodeFixture::new();
+    test.set_loop("auto_merge = true\n");
+    test.shim_git(
+        r#"*"push --force-with-lease=refs/heads/issue-42:"*)
+    REAL_GIT "$@"
+    touch "$SPAR_CODE_DIR/pr-71-opened"
+    exit 0
+    ;;"#,
+    );
+
+    let (ok, out, err) = test.run_issue(&[], "opened-after-publish");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!test.origin_issue_branch().is_empty(), "{said}");
+    assert!(
+        said.contains(
+            "#42 already has pull request #71 open from `issue-42` into `feat/old`, not `main`."
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("issue-42 was already published with this run's work."),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("review:"), "{said}");
+    let calls = test.log("gh.log");
+    assert!(!calls.contains("pr create"), "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
 }
 
 /// Origin refuses pushes, so the branch would go to the fork, where closed

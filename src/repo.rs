@@ -5480,8 +5480,27 @@ impl Repo {
         self.open_numbers("pr", limit, min_number)
     }
 
-    pub fn pr_for_branch(&self, branch: &str) -> Option<PrRef> {
-        self.branch_prs(branch, "open").into_iter().next()
+    /// The open pull request from `branch` into `base`, once the run has
+    /// published the branch. One open into another base is an error naming
+    /// it, since reviewing it would end in a merge into that base.
+    ///
+    /// A failed lookup is `None`. The caller then runs `create_pr`, which
+    /// opens into `base` and confirms by `base`, so a pull request this missed
+    /// still cannot send the run to another base.
+    pub fn published_pr(&self, issue: i64, branch: &str, base: &str) -> Result<Option<PrRef>> {
+        let Ok(text) = self.gh(&[
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "number,url,title,baseRefName",
+        ]) else {
+            return Ok(None);
+        };
+        issue_branch_pr(&text, issue, branch, base)
     }
 
     /// The open pull request for a branch, preserving a failed lookup as an
@@ -5517,20 +5536,6 @@ impl Repo {
             "number,state",
         ]);
         serde_json::from_str::<Vec<BranchPr>>(text.trim()).unwrap_or_default()
-    }
-
-    fn branch_prs(&self, branch: &str, state: &str) -> Vec<PrRef> {
-        let text = self.gh_try(&[
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            state,
-            "--json",
-            "number,url,title",
-        ]);
-        serde_json::from_str::<Vec<PrRef>>(text.trim()).unwrap_or_default()
     }
 
     /// Whether a number names an issue or a pull request.

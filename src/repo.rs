@@ -2448,39 +2448,116 @@ impl Repo {
         Ok(Some(tip))
     }
 
-    /// Refused if a pull request is open from `branch`. Whatever a closed one
-    /// holds, the force push would still move the head of an open one. A tip
-    /// already on `base` is no exception: the pull request can be into another
-    /// base.
+    /// Refused if a pull request is open from `origin/<branch>`.
     ///
     /// Asked with `--state open` because `--state all` returns only the newest
     /// pull requests, and enough closed ones push an older open one out.
-    ///
-    /// A failed lookup is refused too, unless gh cannot reach the repository
-    /// at all, in which case there is no pull request to move.
+    /// Whatever a closed one holds, a force push would still move the head of
+    /// an open one.
     fn refuse_open_pr(&self, branch: &str, base: &str, ahead: usize) -> Result<()> {
+        let shown = format!("origin/{branch}");
         let listed = self.gh(&[
             "pr", "list", "--head", branch, "--state", "open", "--json", "number",
         ]);
-        let open = match listed {
-            Ok(text) => serde_json::from_str::<Vec<BranchPr>>(text.trim())
-                .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?,
-            Err(e) if self.gh_can_reach() => bail!(
-                "could not check whether a pull request is open from origin/{branch}: {}. \
-                 Refusing to force push over one that may be.",
-                e.last_line()
-            ),
-            Err(_) => Vec::new(),
+        let Some(text) = self.pr_lookup(listed, &shown)? else {
+            return Ok(());
         };
-        if let Some(open) = open.first() {
+        let open = serde_json::from_str::<Vec<BranchPr>>(text.trim())
+            .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
+        if let Some(n) = open.first().map(|pr| pr.number) {
             bail!(
                 "origin/{branch} already has {ahead} commit(s) that are not on {base}, and pull \
                  request #{n} is open from it. Rebuilding the branch would force push over that \
-                 pull request.\nRun `spar resume {n}` to continue it, or close it first.",
-                n = open.number
+                 pull request.\nRun `spar resume {n}` to continue it, or close it first."
             );
         }
         Ok(())
+    }
+
+    /// Refused if a pull request is open from `branch` on the fork, into any
+    /// repository. A tip already on the base is no exception: the pull
+    /// request can be into another base.
+    ///
+    /// Asked of the fork's ref rather than with `gh pr list --head`, which
+    /// sees only one repository's pull requests and matches a branch of that
+    /// name on any fork. Every caller has just seen the branch on the fork, so
+    /// a ref GitHub does not resolve is refused: its empty pull request list
+    /// says nothing.
+    fn refuse_open_fork_pr(
+        &self,
+        fork: &Fork,
+        branch: &str,
+        base: &str,
+        ahead: usize,
+    ) -> Result<()> {
+        let shown = format!("{branch} on the fork {}", fork.full_name);
+        let name = fork.full_name.split_once('/').map_or("", |(_, name)| name);
+        let listed = self.gh(&[
+            "api",
+            "graphql",
+            "-f",
+            &format!("owner={}", fork.owner),
+            "-f",
+            &format!("name={name}"),
+            "-f",
+            &format!("ref=refs/heads/{branch}"),
+            "-f",
+            "query=query($owner: String!, $name: String!, $ref: String!) { repository(owner: \
+             $owner, name: $name) { parent { nameWithOwner } ref(qualifiedName: $ref) { \
+             associatedPullRequests(states: OPEN, first: 1) { nodes { number repository { \
+             nameWithOwner } } } } } }",
+            "--jq",
+            ".data.repository | {parent: .parent.nameWithOwner, resolved: (.ref != null), open: \
+             .ref.associatedPullRequests.nodes[0]}",
+        ]);
+        let Some(text) = self.pr_lookup(listed, &shown)? else {
+            return Ok(());
+        };
+        let found = serde_json::from_str::<Value>(text.trim())
+            .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
+        if found["resolved"].as_bool() != Some(true) {
+            bail!(
+                "could not check whether a pull request is open from {shown}: GitHub did not find \
+                 the branch. Refusing to force push over one that may be."
+            );
+        }
+        let Some(n) = found["open"]["number"].as_i64() else {
+            return Ok(());
+        };
+        let into = found["open"]["repository"]["nameWithOwner"]
+            .as_str()
+            .unwrap_or_default();
+        let (pr, next) = if into == found["parent"].as_str().unwrap_or_default() {
+            (
+                format!("#{n}"),
+                format!("Run `spar resume {n}` to continue it, or close it first."),
+            )
+        } else {
+            // Into the fork itself or another fork, which `spar resume` cannot
+            // take up.
+            (format!("{into}#{n}"), "Close it first.".to_string())
+        };
+        bail!(
+            "the fork {} already has {branch} with {ahead} commit(s) that are not on {base}, and \
+             pull request {pr} is open from it. Publishing over it would force push over that \
+             pull request.\n{next}",
+            fork.full_name
+        );
+    }
+
+    /// What a lookup of the pull requests open from `shown` answered, or
+    /// nothing when gh cannot reach the repository at all, in which case
+    /// there is no pull request to move. Any other failure is refused.
+    fn pr_lookup(&self, listed: Result<String>, shown: &str) -> Result<Option<String>> {
+        match listed {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if self.gh_can_reach() => bail!(
+                "could not check whether a pull request is open from {shown}: {}. Refusing to \
+                 force push over one that may be.",
+                e.last_line()
+            ),
+            Err(_) => Ok(None),
+        }
     }
 
     fn refresh_issue_remote_ref(&self, branch: &str) -> Result<Option<String>> {
@@ -4771,7 +4848,13 @@ impl Repo {
             self.refuse_push_that_drops(cwd, head)?;
         }
         let pushed = self
-            .git_push(cwd, target, branch, expected)
+            .git_push(
+                cwd,
+                target,
+                branch,
+                expected,
+                proc::sleep_unless_interrupted,
+            )
             .map_err(|e| push_error(target, branch, &e));
         self.record_write(pushed)
     }
@@ -4868,20 +4951,38 @@ impl Repo {
             push_denial(&refused).unwrap_or("origin refused the push."),
             fork.full_name
         );
-        let target = PushTarget::Fork(fork);
+        let target = PushTarget::Fork(fork.clone());
         // Not `push_to`: a lease on a branch a closed pull request left behind
-        // replaces it, and that branch was never this HEAD's to contain.
-        self.git_push(cwd, &target, branch, lease.as_deref())
-            .map_err(|e| push_error(&target, branch, &e))?;
+        // replaces it, and that branch was never this HEAD's to contain. A
+        // retry comes long enough after the check for a pull request to open
+        // on that branch, so each wait ends by asking again.
+        let mut reopened = None;
+        let pushed = self.git_push(cwd, &target, branch, lease.as_deref(), |wait| {
+            if proc::sleep_unless_interrupted(wait) {
+                return true;
+            }
+            let Some(tip) = &lease else {
+                return false;
+            };
+            reopened = self
+                .commit_count_checked(&self.root, tip, base)
+                .and_then(|ahead| self.refuse_open_fork_pr(&fork, branch, base, ahead))
+                .err();
+            reopened.is_some()
+        });
+        if let Some(refusal) = reopened {
+            return Err(refusal);
+        }
+        pushed.map_err(|e| push_error(&target, branch, &e))?;
         Ok(target)
     }
 
     /// What the first push of `branch` to the fork leases against.
     ///
-    /// Nothing when the fork has no such branch. Its tip when a pull request
-    /// already holds every commit on it beyond `base`, which is what a closed
-    /// pull request leaves, since GitHub keeps the branch on the fork. Anything
-    /// else is work only that branch has, and is refused the way an issue
+    /// Nothing when the fork has no such branch. Its tip when no pull request
+    /// is open from it and a closed one already holds every commit on it
+    /// beyond `base`, which is what a closed pull request leaves, since GitHub
+    /// keeps the branch on the fork. Anything else is refused the way an issue
     /// branch on origin is.
     fn fork_branch_lease(&self, fork: &Fork, branch: &str, base: &str) -> Result<Option<String>> {
         let live_ref = format!("refs/heads/{branch}");
@@ -4907,24 +5008,16 @@ impl Repo {
         ])
         .map_err(unreadable)?;
         let ahead = self.commit_count_checked(&self.root, &local, base);
-        let prs = match ahead {
-            Ok(n) if n > 0 => self.prs_for_branch(branch),
-            _ => Vec::new(),
+        let held = match ahead {
+            Ok(0) => true,
+            Ok(_) => self.pull_request_holds(branch, &local, base),
+            Err(_) => false,
         };
-        let held = matches!(ahead, Ok(0)) || self.settled_pr_holds(&prs, &local, base);
         self.git_try(&["update-ref", "-d", &local]);
         let ahead = ahead?;
-        // Whatever a closed one holds, the push would still move the head of
-        // an open one.
-        if let Some(open) = prs.iter().find(|pr| !pr.is_settled()) {
-            bail!(
-                "the fork {} already has {branch} with {ahead} commit(s) that are not on {base}, \
-                 and pull request #{n} is open from it. Publishing over it would force push over \
-                 that pull request.\nRun `spar resume {n}` to continue it, or close it first.",
-                fork.full_name,
-                n = open.number
-            );
-        }
+        // After the closed heads are fetched, which takes long enough for a
+        // pull request to open.
+        self.refuse_open_fork_pr(fork, branch, base, ahead)?;
         if !held {
             bail!(
                 "the fork {} already has {branch} with {ahead} commit(s) that are not on {base}, \
@@ -4938,12 +5031,14 @@ impl Repo {
         Ok(Some(tip))
     }
 
+    /// `sleep` waits before each further try. See `retry_transient_push`.
     fn git_push(
         &self,
         cwd: &Path,
         target: &PushTarget,
         branch: &str,
         expected: Option<&str>,
+        sleep: impl FnMut(std::time::Duration) -> bool,
     ) -> Result<()> {
         let refspec = format!("HEAD:refs/heads/{branch}");
         let lease = match (expected, target) {
@@ -4960,6 +5055,7 @@ impl Repo {
             branch,
             &target.describe(branch),
             &["push", &lease, target.remote(), &refspec],
+            sleep,
         )
     }
 
@@ -4972,13 +5068,14 @@ impl Repo {
         branch: &str,
         label: &str,
         args: &[&str],
+        sleep: impl FnMut(std::time::Duration) -> bool,
     ) -> Result<()> {
         retry_transient_push(
             label,
             || self.git_at(Some(cwd), args).map(|_| ()),
             || self.remote_branch_is_head(cwd, remote, branch),
             &PUSH_RETRY_WAITS,
-            proc::sleep_unless_interrupted,
+            sleep,
         )
     }
 
@@ -5133,6 +5230,7 @@ impl Repo {
             branch,
             &format!("origin/{branch}"),
             &["push", &lease, "origin", &refspec],
+            proc::sleep_unless_interrupted,
         );
         let result = match pushed {
             Ok(()) => Ok(()),

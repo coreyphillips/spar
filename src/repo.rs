@@ -9662,10 +9662,12 @@ pub struct LinkedPrRow {
 }
 
 impl LinkedPrRow {
+    /// Whether this pull request closes `issue` in its own repository. A
+    /// closing link can name another repository's issue of the same number.
     fn closes(&self, issue: i64) -> bool {
         self.closing_issues_references
             .iter()
-            .any(|linked| linked.number == issue)
+            .any(|linked| linked.number == issue && linked.is_in_repository_of(&self.url))
     }
 
     fn pr_ref(&self) -> PrRef {
@@ -12851,6 +12853,38 @@ mod linked_pr_tests {
         assert!(linked_pr_on_base(&listed, 44, "feat/old")
             .unwrap()
             .is_none());
+    }
+
+    /// #70 closes another repository's #42, which says nothing about this
+    /// repository's #42. #71 closes both, so it is this one's.
+    #[test]
+    fn a_closing_link_to_another_repository_is_not_this_repositorys_issue() {
+        let listed = linked_pr_rows(
+            r#"[{"number":70,"url":"https://github.com/example/project/pull/70",
+                 "baseRefName":"main","closingIssuesReferences":[
+                   {"number":42,"url":"https://github.com/someone/other/issues/42"}]},
+                {"number":71,"url":"https://github.com/example/project/pull/71",
+                 "baseRefName":"main","closingIssuesReferences":[
+                   {"number":42,"url":"https://github.com/someone/other/issues/42"},
+                   {"number":42,"url":"https://github.com/example/project/issues/42"}]}]"#,
+        )
+        .unwrap();
+        let foreign = &listed[..1];
+        assert!(pick_linked_pr(foreign, 42).is_none());
+        assert!(linked_pr_on_base(foreign, 42, "main").unwrap().is_none());
+        // Not this issue's pull request, so not one open on the wrong base either.
+        assert!(linked_pr_on_base(foreign, 42, "feat/old")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(71, pick_linked_pr(&listed, 42).unwrap().number);
+        assert_eq!(
+            71,
+            linked_pr_on_base(&listed, 42, "main")
+                .unwrap()
+                .unwrap()
+                .number
+        );
     }
 
     /// A fork PR cannot be pushed to, so the flag has to survive parsing.

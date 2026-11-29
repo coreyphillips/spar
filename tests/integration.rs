@@ -10092,6 +10092,10 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","baseRefName":"main","closingIssuesReferences":[{"number":42}]}]'
         exit 0
         ;;
+      "linked-elsewhere:pr list --state open --limit "*)
+        printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Other export","baseRefName":"main","closingIssuesReferences":[{"number":42,"url":"https://github.com/someone/other/issues/42"}]}]'
+        exit 0
+        ;;
       "open-pr-holds:pr list --head issue-42 --state all --json "* \
       | "other-base:pr list --head issue-42 --state all --json "* \
       | "branch-lookup-failure:pr list --head issue-42 --state all --json "*)
@@ -10426,6 +10430,24 @@ fn run_reports_a_linked_pr_on_another_base_instead_of_resuming_it() {
     let calls = test.log("gh.log");
     assert!(!calls.contains("pr create"), "{calls}");
     assert!(!calls.contains("pr merge"), "{calls}");
+}
+
+/// #70 closes another repository's #42, which leaves this repository's #42
+/// with no pull request, so the run implements it instead of resuming #70.
+#[cfg(unix)]
+#[test]
+fn run_ignores_a_pull_request_that_closes_another_repositorys_issue() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "linked-elsewhere");
+
+    let said = format!("{out}{err}");
+    assert!(ok, "{said}");
+    assert!(!said.contains("#70"), "{said}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    let calls = test.log("gh.log");
+    assert!(calls.contains("pr create"), "{calls}");
+    assert!(!calls.contains("pr view 70"), "{calls}");
 }
 
 /// An open pull request's `refs/pull/N/head` follows its branch, so it keeps

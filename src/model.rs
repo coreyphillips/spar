@@ -1709,6 +1709,30 @@ pub struct IssueRef {
     pub url: String,
 }
 
+impl IssueRef {
+    /// Whether this issue is in the repository of the pull request at
+    /// `pr_url`, which is the repository its number means anything in.
+    ///
+    /// A URL that does not read as an issue or pull request cannot place the
+    /// link, so it counts as local, as every link did before. Counting it as
+    /// foreign would hide a real pull request, and spar would implement over
+    /// the top of it.
+    pub fn is_in_repository_of(&self, pr_url: &str) -> bool {
+        match (repository_of(&self.url), repository_of(pr_url)) {
+            (Some(issue), Some(pr)) => issue.eq_ignore_ascii_case(pr),
+            _ => true,
+        }
+    }
+}
+
+/// `https://host/owner/name` out of an issue or pull request URL.
+fn repository_of(url: &str) -> Option<&str> {
+    let (rest, number) = url.trim().trim_end_matches('/').rsplit_once('/')?;
+    number.parse::<u64>().ok()?;
+    let (repository, kind) = rest.rsplit_once('/')?;
+    (matches!(kind, "issues" | "pull") && !repository.is_empty()).then_some(repository)
+}
+
 /// An open pull request's size, as one listing call reports it.
 ///
 /// Enough for the screen to say whether a change is worth splitting without
@@ -2093,6 +2117,40 @@ mod tests {
             Some("2d5e2b5"),
             live("2d5e2b5", Some("fb3a7ab")).moved_from("fb3a7ab")
         );
+    }
+
+    fn issue_at(url: &str) -> IssueRef {
+        IssueRef {
+            number: 42,
+            url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_closing_link_is_placed_by_the_repository_in_its_url() {
+        let pr = "https://github.com/example/project/pull/70";
+        assert!(issue_at("https://github.com/example/project/issues/42").is_in_repository_of(pr));
+        assert!(issue_at("https://github.com/Example/Project/issues/42/").is_in_repository_of(pr));
+        assert!(!issue_at("https://github.com/someone/other/issues/42").is_in_repository_of(pr));
+        assert!(
+            !issue_at("https://github.com/example/project-two/issues/42").is_in_repository_of(pr)
+        );
+        assert!(
+            !issue_at("https://ghe.example.com/example/project/issues/42").is_in_repository_of(pr)
+        );
+        assert!(
+            issue_at("https://ghe.example.com/example/project/issues/42")
+                .is_in_repository_of("https://ghe.example.com/example/project/pull/70")
+        );
+    }
+
+    #[test]
+    fn a_closing_link_that_cannot_be_placed_counts_as_local() {
+        let pr = "https://github.com/example/project/pull/70";
+        assert!(issue_at("").is_in_repository_of(pr));
+        assert!(issue_at("not a url").is_in_repository_of(pr));
+        assert!(issue_at("https://github.com/someone/other/issues/42").is_in_repository_of(""));
+        assert!(issue_at("https://github.com/someone/other/issues/42").is_in_repository_of("u70"));
     }
 }
 

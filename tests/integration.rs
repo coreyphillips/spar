@@ -10104,6 +10104,14 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Other export","baseRefName":"main","closingIssuesReferences":[{"number":42,"url":"https://github.com/someone/other/issues/42"}]}]'
         exit 0
         ;;
+      "declined-open-pr:pr list --head issue-42 --state open --json number,url,title,baseRefName")
+        printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Older export","baseRefName":"main"}]'
+        exit 0
+        ;;
+      "declined-other-base:pr list --head issue-42 --state open --json number,url,title,baseRefName")
+        printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Older export","baseRefName":"feat/old"}]'
+        exit 0
+        ;;
       "declined-crowded:pr list --state open --limit "*)
         cat "$SPAR_CODE_DIR/open-prs.json"
         exit 0
@@ -10527,6 +10535,57 @@ fn a_declined_issue_is_left_open_when_the_pull_request_lookup_fails() {
     assert!(!ok, "{said}");
     assert!(
         said.contains("#42 was not closed: the pull request lookup failed"),
+        "{said}"
+    );
+}
+
+/// The case from #227. Closing it as not planned would leave #70 open against
+/// an issue that says it will not be done.
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_with_an_open_pull_request_is_not_closed() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&["--close-skipped"], "declined-open-pr");
+
+    let said = format!("{out}{err}");
+    assert!(ok, "{said}");
+    let calls = test.log("gh.log");
+    let looked = calls
+        .find("pr list --head issue-42 --state open")
+        .expect(&calls);
+    let commented = calls.find("issue comment 42").expect(&calls);
+    assert!(looked < commented, "{calls}");
+    assert!(!calls.contains("issue close"), "{calls}");
+    assert!(
+        said.contains("left #42 open, https://github.com/example/project/pull/70 is open for it"),
+        "{said}"
+    );
+    assert!(
+        said.contains("#42 skipped by both reviewers, commented on and left open"),
+        "{said}"
+    );
+}
+
+/// The refusal for another base is the reason the issue stays open, and it is
+/// printed even though no agent will work the issue.
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_with_a_pull_request_on_another_base_is_not_closed() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&["--close-skipped"], "declined-other-base");
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    let calls = test.log("gh.log");
+    assert!(calls.contains("issue comment 42"), "{calls}");
+    assert!(!calls.contains("issue close"), "{calls}");
+    assert!(
+        said.contains(
+            "#42 was not closed: #42 already has pull request #70 open from `issue-42` into \
+             `feat/old`, not `main`. Retarget it, close it, or run `spar resume 70`."
+        ),
         "{said}"
     );
 }

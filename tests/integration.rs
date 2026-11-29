@@ -10075,7 +10075,9 @@ case "$1 $2" in
         exit 0
         ;;
       "no-github:pr list --head issue-42 --state open --json "* \
-      | "no-github:pr list --state open --limit "*)
+      | "no-github:pr list --state open --limit "* \
+      | "declined-unanswered:pr list --head issue-42 --state open --json "* \
+      | "declined-unanswered:pr list --state open --limit "*)
         printf '%s\n' "$SPAR_NO_GITHUB" >&2
         exit 1
         ;;
@@ -10169,6 +10171,10 @@ case "$1 $2" in
   "pr comment"|"issue comment"|"issue close") : ;;
   "repo view")
     case "${SPAR_CODE_MODE:-}" in
+      declined-unanswered)
+        printf '%s\n' 'no git remotes found' >&2
+        exit 1
+        ;;
       unreachable-then-linked|no-github)
         printf '%s\n' "$SPAR_NO_GITHUB" >&2
         exit 1
@@ -10451,6 +10457,24 @@ fn a_declined_issue_is_left_open_when_the_pull_request_list_is_cut_off() {
     );
     assert!(
         said.contains("#42 skipped by both reviewers, commented on and left open"),
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_is_left_open_when_the_pull_request_lookup_fails() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&["--close-skipped"], "declined-unanswered");
+
+    let calls = test.log("gh.log");
+    assert!(!calls.contains("issue close"), "{calls}");
+    assert!(calls.contains("issue comment 42"), "{calls}");
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("#42 was not closed: the pull request lookup failed"),
         "{said}"
     );
 }

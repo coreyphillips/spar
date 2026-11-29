@@ -1292,15 +1292,17 @@ pub enum OpenPr {
     /// None in the repo-wide list is for the issue, but that list filled its
     /// page, so one past it may be.
     Unseen,
+    /// The lookup failed and the repository probe could not reach GitHub.
+    Unavailable,
 }
 
 impl OpenPr {
-    /// The pull request, taking `Unseen` for none. Right only where acting on
-    /// a missed pull request leaves something a person can see and undo.
+    /// The pull request if one was found. Callers that need to confirm absence
+    /// must match `OpenPr::None` directly.
     pub fn into_pr(self) -> Option<PrRef> {
         match self {
             OpenPr::Found(pr) => Some(pr),
-            OpenPr::None | OpenPr::Unseen => None,
+            OpenPr::None | OpenPr::Unseen | OpenPr::Unavailable => None,
         }
     }
 }
@@ -5595,10 +5597,9 @@ impl Repo {
     /// Falling back to GitHub's own issue linkage is what lets spar pick up a
     /// pull request a person started on a branch named anything at all.
     ///
-    /// An error rather than `None` when the question could not be asked. The
-    /// two answers are not interchangeable: "no pull request exists" is the one
-    /// that makes spar implement over the top of somebody's work and open a
-    /// second pull request for the same issue.
+    /// A failed lookup against a reachable repository is an error because
+    /// reporting absence could make spar open a duplicate pull request.
+    /// A probe reporting the repository is unreachable yields `Unavailable`.
     ///
     /// An open pull request for the issue on a base other than `base` is an
     /// error too, naming it: neither resuming it nor building beside it is
@@ -5649,7 +5650,10 @@ impl Repo {
                     spar_err!("could not read the pull request list while looking for #{issue}")
                 })?
             }
-            Err(e) => return self.unanswered_pr_lookup(issue, e).map(|()| OpenPr::None),
+            Err(e) => {
+                self.unanswered_pr_lookup(issue, e)?;
+                return Ok(OpenPr::Unavailable);
+            }
         };
         let default = self.default_branch(base);
         if !base.eq_ignore_ascii_case(&default) {
@@ -5680,10 +5684,8 @@ impl Repo {
     ///
     /// An error, because "no pull request exists" is the answer that makes spar
     /// implement from scratch and open a second pull request over somebody's
-    /// work. The one exception is a repository gh cannot reach at all: there is
-    /// no pull request to collide with when there is no GitHub repository in
-    /// play, and every later write would fail anyway. That case is a warning and
-    /// a `None`, so a run against a plain git remote behaves as it always did.
+    /// work. A probe that reports the repository is unreachable downgrades the
+    /// failure to a warning so runs against plain git remotes can proceed.
     fn unanswered_pr_lookup(&self, issue: i64, e: crate::error::SparError) -> Result<()> {
         if self.gh_can_reach() {
             return Err(refused_pr_lookup(issue, &e));

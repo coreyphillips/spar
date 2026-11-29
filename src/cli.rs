@@ -1912,6 +1912,7 @@ fn nothing_open_for(cfg: &Config, repo: &Repo, issue: i64, stopped: &mut Vec<Str
             "none of the {} open pull requests listed is for it, and the list was cut off there",
             crate::repo::FETCH_CEILING
         ),
+        Ok(OpenPr::Unavailable) => "the pull request lookup failed".to_string(),
         Err(e) => e.to_string(),
     };
     log!("  left #{issue} open: {why}");

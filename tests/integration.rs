@@ -10086,8 +10086,23 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"state":"CLOSED"},{"number":71,"state":"OPEN"}]'
         exit 0
         ;;
-      "closed-and-open:pr list --head issue-42 --state open --json number")
+      "closed-and-open:pr list --head issue-42 --state open --json number" \
+      | "fork-closed-and-open:pr list --head issue-42 --state open --json number")
         printf '%s\n' '[{"number":71}]'
+        exit 0
+        ;;
+      "fork-opened-during-implementation:pr list --head issue-42 --state all --json "* \
+      | "fork-opened-during-retry:pr list --head issue-42 --state all --json "*)
+        printf '%s\n' '[{"number":70,"state":"CLOSED"}]'
+        exit 0
+        ;;
+      "fork-opened-during-implementation:pr list --head issue-42 --state open --json "* \
+      | "fork-opened-during-retry:pr list --head issue-42 --state open --json "*)
+        if [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
+          printf '%s\n' '[{"number":71,"url":"https://github.com/example/project/pull/71","title":"Older export","baseRefName":"feat/old"}]'
+        else
+          printf '%s\n' '[]'
+        fi
         exit 0
         ;;
       "linked-other-base:pr list --state open --limit "*)
@@ -10196,10 +10211,10 @@ case "$1 $2" in
   "api repos/{owner}/{repo}/issues/42") printf '%s\n' 'issue' ;;
   "api --paginate") printf '%s\n' '[]' ;;
   "api repos/{owner}/{repo}"|"api graphql")
-    if [ "${SPAR_CODE_MODE:-}" != fork-closed-and-open ]; then
-      printf 'unexpected gh call: %s\n' "$*" >&2
-      exit 64
-    fi
+    case "${SPAR_CODE_MODE:-}" in
+      fork-*) ;;
+      *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+    esac
     if [ "$2" = graphql ]; then
       printf '[{"nameWithOwner":"someone/project","owner":{"login":"someone"},"sshUrl":"%s","url":"%s"}]\n' \
         "$SPAR_CODE_DIR/fork.git" "$SPAR_CODE_DIR/fork.git"
@@ -10240,7 +10255,8 @@ case "$*" in
     printf '%s\n' "implement:$1" >> "$SPAR_CODE_DIR/stages.log"
     touch "$SPAR_CODE_DIR/implemented"
     case "${SPAR_CODE_MODE:-}" in
-      opened-during-implementation|publish-lookup-failure|crowded-out)
+      opened-during-implementation|publish-lookup-failure|crowded-out \
+      | fork-opened-during-implementation)
         touch "$SPAR_CODE_DIR/pr-71-opened" ;;
     esac
     printf 'CSV export\n' > export.txt
@@ -10377,6 +10393,28 @@ esac
             &self.fx.dir.join("fake-bin/git"),
             &shim.replace("REAL_GIT", &real),
         );
+    }
+
+    /// The `fork-*` modes' fork, with `tip` as its `issue-42`, and an origin
+    /// that refuses every push from here on the way GitHub does.
+    fn deny_origin_with_fork(&self, tip: &str) -> PathBuf {
+        let fork = self.fx.dir.join("fork.git");
+        std::fs::create_dir_all(&fork).unwrap();
+        git(&fork, &["init", "-q", "--bare", "-b", "main"]);
+        git(
+            &self.fx.work,
+            &[
+                "push",
+                "-q",
+                fork.to_str().unwrap(),
+                &format!("{tip}:refs/heads/issue-42"),
+            ],
+        );
+        executable(
+            &self.fx.dir.join("origin.git/hooks/pre-receive"),
+            "#!/bin/sh\necho 'Permission to example/project.git denied to someone.' >&2\nexit 1\n",
+        );
+        fork
     }
 }
 
@@ -10820,6 +10858,108 @@ fn a_closed_pull_request_does_not_cover_for_an_open_one_on_the_fork() {
     assert!(!test.log("stages.log").contains("implement:"), "{said}");
     assert!(!test.log("gh.log").contains("pr create"), "{said}");
     assert_eq!(before, git(&fork, &["rev-parse", "issue-42"]), "{said}");
+}
+
+/// What a refusal to publish over #71 on the fork leaves: the fork's tip where
+/// it was, and the run's work on the local branch.
+#[cfg(unix)]
+fn assert_fork_pr_kept(test: &CodeFixture, fork: &Path, before: &str, said: &str) {
+    assert!(
+        said.contains("the fork someone/project already has issue-42"),
+        "{said}"
+    );
+    assert!(said.contains("pull request #71 is open from it"), "{said}");
+    assert!(
+        said.contains("The work is kept on the local branch issue-42"),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("review:"), "{said}");
+    let calls = test.log("gh.log");
+    assert!(!calls.contains("pr create"), "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert_eq!(
+        before,
+        git(fork, &["rev-parse", "issue-42"]).trim(),
+        "{said}"
+    );
+    assert_eq!(
+        "CSV export\n",
+        git(&test.fx.work, &["show", "issue-42:export.txt"]),
+        "{said}"
+    );
+}
+
+/// The fork's `issue-42` is already on `main` when #71 opens from it into
+/// `feat/old` during implementation, and origin refuses the push.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_opened_on_a_fork_tip_already_on_base_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = git(&test.fx.work, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    let fork = test.deny_origin_with_fork(&before);
+
+    let (ok, out, err) = test.run_issue(&[], "fork-opened-during-implementation");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert_fork_pr_kept(&test, &fork, &before, &said);
+}
+
+/// The fork's `issue-42` has a commit closed #70 holds, and #71 opens from it
+/// during implementation, older than every closed pull request `--state all`
+/// returns.
+#[cfg(unix)]
+#[test]
+fn an_open_pull_request_on_the_fork_past_the_closed_ones_listed_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = test.publish_issue_branch();
+    git(
+        &test.fx.work,
+        &["push", "-q", "origin", "--delete", "issue-42"],
+    );
+    let fork = test.deny_origin_with_fork(&before);
+
+    let (ok, out, err) = test.run_issue(&[], "fork-opened-during-implementation");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(
+        said.contains("issue-42 with 1 commit(s) that are not on main"),
+        "{said}"
+    );
+    assert_fork_pr_kept(&test, &fork, &before, &said);
+}
+
+/// The first push to the fork fails with a 502, and #71 opens from the fork's
+/// `issue-42` before it is tried again.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_opened_before_a_fork_push_is_retried_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = git(&test.fx.work, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    let fork = test.deny_origin_with_fork(&before);
+    test.shim_git(
+        r#"*"push --force-with-lease=refs/heads/issue-42:"*"fork.git HEAD:refs/heads/issue-42")
+    if [ ! -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
+        touch "$SPAR_CODE_DIR/pr-71-opened"
+        printf '%s\n' 'error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502' >&2
+        exit 1
+    fi
+    ;;"#,
+    );
+
+    let (ok, out, err) = test.run_issue(&[], "fork-opened-during-retry");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(said.contains("Pushing again in 10s"), "{said}");
+    assert_fork_pr_kept(&test, &fork, &before, &said);
 }
 
 /// The branch lookup fails and `repo view` says there is no GitHub remote,

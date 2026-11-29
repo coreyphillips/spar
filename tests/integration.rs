@@ -10097,7 +10097,8 @@ case "$1 $2" in
         exit 0
         ;;
       "fork-opened-during-implementation:pr list --head issue-42 --state open --json "* \
-      | "fork-opened-during-retry:pr list --head issue-42 --state open --json "*)
+      | "fork-opened-during-retry:pr list --head issue-42 --state open --json "* \
+      | "fork-opened-in-fork:pr list --repo someone/project --head issue-42 --state open --json number")
         if [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
           printf '%s\n' '[{"number":71,"url":"https://github.com/example/project/pull/71","title":"Older export","baseRefName":"feat/old"}]'
         else
@@ -10256,7 +10257,7 @@ case "$*" in
     touch "$SPAR_CODE_DIR/implemented"
     case "${SPAR_CODE_MODE:-}" in
       opened-during-implementation|publish-lookup-failure|crowded-out \
-      | fork-opened-during-implementation)
+      | fork-opened-during-implementation | fork-opened-in-fork)
         touch "$SPAR_CODE_DIR/pr-71-opened" ;;
     esac
     printf 'CSV export\n' > export.txt
@@ -10863,12 +10864,15 @@ fn a_closed_pull_request_does_not_cover_for_an_open_one_on_the_fork() {
 /// What a refusal to publish over #71 on the fork leaves: the fork's tip where
 /// it was, and the run's work on the local branch.
 #[cfg(unix)]
-fn assert_fork_pr_kept(test: &CodeFixture, fork: &Path, before: &str, said: &str) {
+fn assert_fork_pr_kept(test: &CodeFixture, fork: &Path, pr: &str, before: &str, said: &str) {
     assert!(
         said.contains("the fork someone/project already has issue-42"),
         "{said}"
     );
-    assert!(said.contains("pull request #71 is open from it"), "{said}");
+    assert!(
+        said.contains(&format!("pull request {pr} is open from it")),
+        "{said}"
+    );
     assert!(
         said.contains("The work is kept on the local branch issue-42"),
         "{said}"
@@ -10905,7 +10909,27 @@ fn a_pull_request_opened_on_a_fork_tip_already_on_base_is_not_published_over() {
     assert!(!ok, "{out}\n{err}");
     let said = format!("{out}{err}");
     assert!(test.log("stages.log").contains("implement:"), "{said}");
-    assert_fork_pr_kept(&test, &fork, &before, &said);
+    assert_fork_pr_kept(&test, &fork, "#71", &before, &said);
+}
+
+/// As above, but #71 is into the fork's own `feat/old`, so only the fork's
+/// pull requests list it.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_opened_within_the_fork_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = git(&test.fx.work, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    let fork = test.deny_origin_with_fork(&before);
+
+    let (ok, out, err) = test.run_issue(&[], "fork-opened-in-fork");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!said.contains("spar resume 71"), "{said}");
+    assert_fork_pr_kept(&test, &fork, "someone/project#71", &before, &said);
 }
 
 /// The fork's `issue-42` has a commit closed #70 holds, and #71 opens from it
@@ -10931,7 +10955,7 @@ fn an_open_pull_request_on_the_fork_past_the_closed_ones_listed_is_not_published
         said.contains("issue-42 with 1 commit(s) that are not on main"),
         "{said}"
     );
-    assert_fork_pr_kept(&test, &fork, &before, &said);
+    assert_fork_pr_kept(&test, &fork, "#71", &before, &said);
 }
 
 /// The first push to the fork fails with a 502, and #71 opens from the fork's
@@ -10959,7 +10983,7 @@ fn a_pull_request_opened_before_a_fork_push_is_retried_is_not_published_over() {
     assert!(!ok, "{out}\n{err}");
     let said = format!("{out}{err}");
     assert!(said.contains("Pushing again in 10s"), "{said}");
-    assert_fork_pr_kept(&test, &fork, &before, &said);
+    assert_fork_pr_kept(&test, &fork, "#71", &before, &said);
 }
 
 /// The branch lookup fails and `repo view` says there is no GitHub remote,

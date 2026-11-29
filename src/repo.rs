@@ -2451,7 +2451,7 @@ impl Repo {
     /// Refused if a pull request is open from `origin/<branch>`. See
     /// `open_pr_from`.
     fn refuse_open_pr(&self, branch: &str, base: &str, ahead: usize) -> Result<()> {
-        if let Some(n) = self.open_pr_from(branch, &format!("origin/{branch}"))? {
+        if let Some(n) = self.open_pr_from(None, branch, &format!("origin/{branch}"))? {
             bail!(
                 "origin/{branch} already has {ahead} commit(s) that are not on {base}, and pull \
                  request #{n} is open from it. Rebuilding the branch would force push over that \
@@ -2471,31 +2471,47 @@ impl Repo {
         ahead: usize,
     ) -> Result<()> {
         let shown = format!("{branch} on the fork {}", fork.full_name);
-        if let Some(n) = self.open_pr_from(branch, &shown)? {
-            bail!(
-                "the fork {} already has {branch} with {ahead} commit(s) that are not on {base}, \
-                 and pull request #{n} is open from it. Publishing over it would force push over \
-                 that pull request.\nRun `spar resume {n}` to continue it, or close it first.",
-                fork.full_name
-            );
-        }
-        Ok(())
+        let (pr, next) = if let Some(n) = self.open_pr_from(None, branch, &shown)? {
+            (
+                format!("#{n}"),
+                format!("Run `spar resume {n}` to continue it, or close it first."),
+            )
+        } else if let Some(n) = self.open_pr_from(Some(&fork.full_name), branch, &shown)? {
+            // One into a branch of the fork itself is listed only on the fork,
+            // and is not one `spar resume` can take up.
+            (
+                format!("{}#{n}", fork.full_name),
+                "Close it first.".to_string(),
+            )
+        } else {
+            return Ok(());
+        };
+        bail!(
+            "the fork {} already has {branch} with {ahead} commit(s) that are not on {base}, and \
+             pull request {pr} is open from it. Publishing over it would force push over that \
+             pull request.\n{next}",
+            fork.full_name
+        );
     }
 
-    /// The pull request open from `branch`, which `shown` names in the
-    /// refusal a failed lookup gives. Whatever a closed one holds, a force
-    /// push would still move the head of an open one. A tip already on the
-    /// base is no exception: the pull request can be into another base.
+    /// The pull request open from `branch` in `repo`, or in this repository
+    /// when that is `None`. `shown` names the branch in the refusal a failed
+    /// lookup gives. Whatever a closed one holds, a force push would still
+    /// move the head of an open one. A tip already on the base is no
+    /// exception: the pull request can be into another base.
     ///
     /// Asked with `--state open` because `--state all` returns only the newest
     /// pull requests, and enough closed ones push an older open one out.
     ///
     /// A failed lookup is refused too, unless gh cannot reach the repository
     /// at all, in which case there is no pull request to move.
-    fn open_pr_from(&self, branch: &str, shown: &str) -> Result<Option<i64>> {
-        let listed = self.gh(&[
-            "pr", "list", "--head", branch, "--state", "open", "--json", "number",
-        ]);
+    fn open_pr_from(&self, repo: Option<&str>, branch: &str, shown: &str) -> Result<Option<i64>> {
+        let mut args = vec!["pr", "list"];
+        if let Some(repo) = repo {
+            args.extend(["--repo", repo]);
+        }
+        args.extend(["--head", branch, "--state", "open", "--json", "number"]);
+        let listed = self.gh(&args);
         let open = match listed {
             Ok(text) => serde_json::from_str::<Vec<BranchPr>>(text.trim())
                 .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?,

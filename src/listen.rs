@@ -44,7 +44,7 @@ use crate::config::{Config, ListenCfg, OnMention, OwnPr, ReviewOrIgnore, RunOrIg
 use crate::error::Result;
 use crate::model::{AssignedIssue, IssueRun, ItemKind, Login, PrSweepRow, ReviewRequested, Status};
 use crate::proc;
-use crate::repo::{ApiResponse, Repo};
+use crate::repo::{ApiResponse, OpenPr, Repo};
 use crate::review_only::{self, RecheckMode, ReviewOpts};
 use crate::spend;
 use crate::{bail, log, logdim, logwarn, spar_err};
@@ -1383,7 +1383,7 @@ fn sweep_rows(
         }
         // A named issue's open pull request joins the watch once spar has
         // reviewed it, so a review requested again there is a second look.
-        if let Ok(Some(pr)) = repo.try_open_pr_for_issue(*issue, cfg.base_branch()) {
+        if let Ok(OpenPr::Found(pr)) = repo.try_open_pr_for_issue(*issue, cfg.base_branch()) {
             if repo.read_review_record(pr.number).is_some_and(|r| r.posted) {
                 swept.rows.push(repo.sweep_pr(pr.number)?);
             }
@@ -1459,7 +1459,9 @@ fn facts(
         }
         ItemKind::Issue => {
             let issue = repo.read_issue(number)?;
-            let open_pr = repo.try_open_pr_for_issue(number, cfg.base_branch())?;
+            let open_pr = repo
+                .try_open_pr_for_issue(number, cfg.base_branch())?
+                .into_pr();
             let linked = open_pr.as_ref().and_then(|pr| {
                 repo.read_review_record(pr.number)
                     .filter(|r| r.posted)

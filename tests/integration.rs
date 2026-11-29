@@ -10096,6 +10096,10 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Other export","baseRefName":"main","closingIssuesReferences":[{"number":42,"url":"https://github.com/someone/other/issues/42"}]}]'
         exit 0
         ;;
+      "declined-crowded:pr list --state open --limit "*)
+        cat "$SPAR_CODE_DIR/open-prs.json"
+        exit 0
+        ;;
       "open-pr-holds:pr list --head issue-42 --state all --json "* \
       | "other-base:pr list --head issue-42 --state all --json "* \
       | "branch-lookup-failure:pr list --head issue-42 --state all --json "*)
@@ -10162,7 +10166,7 @@ case "$1 $2" in
       *) exit 64 ;;
     esac
     ;;
-  "pr comment"|"issue comment") : ;;
+  "pr comment"|"issue comment"|"issue close") : ;;
   "repo view")
     case "${SPAR_CODE_MODE:-}" in
       unreachable-then-linked|no-github)
@@ -10218,6 +10222,12 @@ case "$*" in
   *"You are triaging GitHub issues"*)
     printf '%s\n' "triage:$1" >> "$SPAR_CODE_DIR/stages.log"
     if [ "${SPAR_CODE_MODE:-}" = triage-failure ]; then exit 1; fi
+    case "${SPAR_CODE_MODE:-}" in
+      declined*)
+        printf '%s\n' '{"issues":[{"issue":42,"worth_doing":false,"tracker":false,"reason":"Not worth it","complexity":"s","depends_on":[],"risk":"low"}]}'
+        exit 0
+        ;;
+    esac
     printf '%s\n' '{"issues":[{"issue":42,"worth_doing":true,"tracker":false,"reason":"Useful export","complexity":"s","depends_on":[],"risk":"low"}]}'
     ;;
   *"Implement GitHub issue #42"*)
@@ -10384,6 +10394,65 @@ fn run_refuses_an_issue_whose_branch_is_open_into_another_base() {
     assert!(!test.log("stages.log").contains("implement:"), "{said}");
     assert!(!test.log("gh.log").contains("pr create"), "{said}");
     assert_eq!(before, test.origin_issue_branch(), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_is_closed_when_no_pull_request_is_open_for_it() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&["--close-skipped"], "declined");
+
+    let said = format!("{out}{err}");
+    assert!(ok, "{said}");
+    let calls = test.log("gh.log");
+    let looked = calls
+        .find("pr list --state open --limit 500 --json number,url,title,baseRefName")
+        .expect(&calls);
+    let closed = calls.find("issue close 42").expect(&calls);
+    assert!(looked < closed, "{calls}");
+    assert!(
+        said.contains("#42 skipped by both reviewers, commented on and closed"),
+        "{said}"
+    );
+}
+
+/// One linked to #42 could be row 501, so the list is no answer either way.
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_is_left_open_when_the_pull_request_list_is_cut_off() {
+    let test = CodeFixture::new();
+    let rows: Vec<String> = (100..600)
+        .map(|n| {
+            format!(
+                r#"{{"number":{n},"url":"https://github.com/example/project/pull/{n}","title":"Other","baseRefName":"main","closingIssuesReferences":[]}}"#
+            )
+        })
+        .collect();
+    std::fs::write(
+        test.fx.dir.join("open-prs.json"),
+        format!("[{}]", rows.join(",")),
+    )
+    .unwrap();
+
+    let (ok, out, err) = test.run_issue(&["--close-skipped"], "declined-crowded");
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    let calls = test.log("gh.log");
+    assert!(calls.contains("issue comment 42"), "{calls}");
+    assert!(!calls.contains("issue close"), "{calls}");
+    assert!(
+        said.contains(
+            "#42 was not closed: none of the 500 open pull requests listed is for it, and the \
+             list was cut off there"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("#42 skipped by both reviewers, commented on and left open"),
+        "{said}"
+    );
 }
 
 #[cfg(unix)]

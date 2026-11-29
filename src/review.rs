@@ -31,7 +31,7 @@ use crate::model::{
     PrView, ResponseDoc, Review, Ruled, Settled, Severity, SkippedItem, Status, Verdict,
     STATE_VERSION,
 };
-use crate::repo::{PushTarget, Repo};
+use crate::repo::{OpenPr, PushTarget, Repo};
 use crate::style::{self, Style};
 use crate::template::fill;
 use crate::tracker::{self, Item};
@@ -638,7 +638,14 @@ pub fn run_nth_issue(
     // the PR with nothing to say it ever existed.
     // A failed lookup is not an answer. "No pull request exists" is what makes
     // spar implement from scratch, so it has to be something GitHub said.
-    match repo.try_open_pr_for_issue(item.issue, cfg.base_branch()) {
+    //
+    // A list too long to see the end of reads as no pull request here. The
+    // worst of that is a second pull request beside one nobody could see,
+    // where refusing would stop every new issue in a repository that busy.
+    match repo
+        .try_open_pr_for_issue(item.issue, cfg.base_branch())
+        .map(OpenPr::into_pr)
+    {
         Ok(Some(existing)) => {
             log!(
                 "#{}: {} is already open, continuing it instead of implementing again",

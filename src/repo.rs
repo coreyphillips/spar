@@ -1283,6 +1283,28 @@ impl BranchPr {
     }
 }
 
+/// What `try_open_pr_for_issue` could say about an issue's open pull request.
+#[derive(Debug, Clone)]
+pub enum OpenPr {
+    Found(PrRef),
+    /// Every open pull request was listed and none is for the issue.
+    None,
+    /// None in the repo-wide list is for the issue, but that list filled its
+    /// page, so one past it may be.
+    Unseen,
+}
+
+impl OpenPr {
+    /// The pull request, taking `Unseen` for none. Right only where acting on
+    /// a missed pull request leaves something a person can see and undo.
+    pub fn into_pr(self) -> Option<PrRef> {
+        match self {
+            OpenPr::Found(pr) => Some(pr),
+            OpenPr::None | OpenPr::Unseen => None,
+        }
+    }
+}
+
 fn based_pr_rows(text: &str, branch: &str) -> Result<Vec<BasedPrRow>> {
     serde_json::from_str::<Vec<BasedPrRow>>(text.trim())
         .map_err(|e| spar_err!("unexpected pull request list for branch {branch}: {e}"))
@@ -5581,7 +5603,11 @@ impl Repo {
     /// An open pull request for the issue on a base other than `base` is an
     /// error too, naming it: neither resuming it nor building beside it is
     /// what a run on `base` should do.
-    pub fn try_open_pr_for_issue(&self, issue: i64, base: &str) -> Result<Option<PrRef>> {
+    ///
+    /// `Unseen` rather than `None` when the repo-wide list filled its page
+    /// without a match. It is not an error, because in a repository that busy
+    /// it would refuse every issue that has no pull request yet.
+    pub fn try_open_pr_for_issue(&self, issue: i64, base: &str) -> Result<OpenPr> {
         let branch = self.branch_for_issue(issue);
         // Not `pr_for_branch`, which reads a failed lookup as no pull request.
         let unanswered = match self.gh(&[
@@ -5595,7 +5621,7 @@ impl Repo {
             "number,url,title,baseRefName",
         ]) {
             Ok(text) => match issue_branch_pr(&text, issue, &branch, base)? {
-                Some(pr) => return Ok(Some(pr)),
+                Some(pr) => return Ok(OpenPr::Found(pr)),
                 None => None,
             },
             Err(e) => {
@@ -5623,14 +5649,8 @@ impl Repo {
                     spar_err!("could not read the pull request list while looking for #{issue}")
                 })?
             }
-            Err(e) => return self.unanswered_pr_lookup(issue, e).map(|()| None),
+            Err(e) => return self.unanswered_pr_lookup(issue, e).map(|()| OpenPr::None),
         };
-        if listed.len() >= FETCH_CEILING {
-            logwarn!(
-                "#{issue}: the open pull request list filled its page of {FETCH_CEILING}, so a \
-                 pull request past it cannot be seen from here."
-            );
-        }
         let default = self.default_branch(base);
         if !base.eq_ignore_ascii_case(&default) {
             // GitHub populates closingIssuesReferences only for pull requests
@@ -5643,7 +5663,17 @@ impl Repo {
                  there is one."
             );
         }
-        linked_pr_on_base(&listed, issue, base)
+        if let Some(pr) = linked_pr_on_base(&listed, issue, base)? {
+            return Ok(OpenPr::Found(pr));
+        }
+        if listed.len() >= FETCH_CEILING {
+            logwarn!(
+                "#{issue}: the open pull request list filled its page of {FETCH_CEILING}, so a \
+                 pull request past it cannot be seen from here."
+            );
+            return Ok(OpenPr::Unseen);
+        }
+        Ok(OpenPr::None)
     }
 
     /// What to do when GitHub would not say whether a pull request exists.

@@ -19,7 +19,7 @@ use crate::listen;
 use crate::model::{Issue, IssueRun, ItemKind, Plan, PlanItem, Status};
 use crate::proc::{self, ExecOpts};
 use crate::progress::Progress;
-use crate::repo::{Repo, WriteSummary};
+use crate::repo::{OpenPr, Repo, WriteSummary};
 use crate::review;
 use crate::review_only;
 use crate::spend;
@@ -538,7 +538,10 @@ fn dispatch(cli: Cli) -> Result<i32> {
             let sorted = classify(&repo, &numbers)?;
             let mut targets = sorted.prs;
             for number in sorted.issues {
-                match repo.try_open_pr_for_issue(number, cfg.base_branch()) {
+                match repo
+                    .try_open_pr_for_issue(number, cfg.base_branch())
+                    .map(OpenPr::into_pr)
+                {
                     Ok(Some(pr)) => {
                         log!("#{number} is an issue; reviewing its open PR {}", pr.url);
                         targets.push(pr.number);
@@ -665,7 +668,10 @@ fn dispatch(cli: Cli) -> Result<i32> {
             // catch, and when the issue has work open there is a branch to act
             // on, so route to it rather than refusing.
             for number in sorted.issues {
-                match repo.try_open_pr_for_issue(number, cfg.base_branch()) {
+                match repo
+                    .try_open_pr_for_issue(number, cfg.base_branch())
+                    .map(OpenPr::into_pr)
+                {
                     Ok(Some(pr)) => {
                         log!(
                             "#{number} is an issue; checking in on its open PR {}",
@@ -727,7 +733,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     ItemKind::Pr => Some(number),
                     ItemKind::Issue => {
                         match repo.try_open_pr_for_issue(number, cfg.base_branch()) {
-                            Ok(found) => found.map(|pr| {
+                            Ok(found) => found.into_pr().map(|pr| {
                                 log!("#{number} is an issue; splitting its open PR {}", pr.url);
                                 pr.number
                             }),
@@ -975,7 +981,10 @@ fn dispatch(cli: Cli) -> Result<i32> {
             // An issue number handed to `resume` is not a mistake worth
             // refusing over. If work is already open for it, continue that.
             for number in sorted.issues {
-                match repo.try_open_pr_for_issue(number, cfg.base_branch()) {
+                match repo
+                    .try_open_pr_for_issue(number, cfg.base_branch())
+                    .map(OpenPr::into_pr)
+                {
                     Ok(Some(pr)) => {
                         log!("#{number} is an issue; continuing its open PR {}", pr.url);
                         results.push(review::resume_pr(
@@ -1313,7 +1322,7 @@ fn work_issues(
                 break;
             }
         };
-        act_on_plan(cfg, repo, &plan);
+        let closed = act_on_plan(cfg, repo, &plan, stopped);
         repo.remember_contested(&plan.contested);
         for item in &plan.contested {
             parked.push(format!(
@@ -1325,7 +1334,7 @@ fn work_issues(
         for item in &plan.skipped {
             let what = if item.tracker {
                 "left open as a tracker"
-            } else if cfg.loop_cfg.close_skipped {
+            } else if closed.contains(&item.issue) {
                 "commented on and closed"
             } else {
                 "commented on and left open"
@@ -1856,17 +1865,28 @@ fn make_plan(
 /// somebody recorded against are the reason the issue exists. spar closed a
 /// real one as "not planned" while all three of its subtasks were open, which
 /// is what this exists to stop.
-fn act_on_plan(cfg: &Config, repo: &Repo, plan: &Plan) {
+///
+/// Nor is an issue unless GitHub has just said no pull request is open for it.
+/// A lookup that failed, or a list too long to see the end of, is not that
+/// answer, and the issue is left open with a stopped note saying why. Returns
+/// the issues it closed.
+fn act_on_plan(cfg: &Config, repo: &Repo, plan: &Plan, stopped: &mut Vec<String>) -> BTreeSet<i64> {
+    let mut closed = BTreeSet::new();
     for item in &plan.skipped {
         let body = review::skip_comment(item, &repo.style);
-        let close = cfg.loop_cfg.close_skipped && !item.tracker;
+        let close = cfg.loop_cfg.close_skipped
+            && !item.tracker
+            && nothing_open_for(cfg, repo, item.issue, stopped);
         let outcome = if close {
             repo.close_issue(item.issue, &body)
         } else {
             repo.comment_issue(item.issue, &body)
         };
         match outcome {
-            Ok(()) if close => log!("  closed #{}", item.issue),
+            Ok(()) if close => {
+                log!("  closed #{}", item.issue);
+                closed.insert(item.issue);
+            }
             Ok(()) if item.tracker => {
                 log!(
                     "  left #{} open, it tracks work filed elsewhere",
@@ -1877,6 +1897,27 @@ fn act_on_plan(cfg: &Config, repo: &Repo, plan: &Plan) {
             Err(e) => logdim!("could not update #{}: {e}", item.issue),
         }
     }
+    closed
+}
+
+/// Whether GitHub said outright that no pull request is open for `issue`.
+fn nothing_open_for(cfg: &Config, repo: &Repo, issue: i64, stopped: &mut Vec<String>) -> bool {
+    let why = match repo.try_open_pr_for_issue(issue, cfg.base_branch()) {
+        Ok(OpenPr::None) => return true,
+        Ok(OpenPr::Found(pr)) => {
+            log!("  left #{issue} open, {} is open for it", pr.url);
+            return false;
+        }
+        Ok(OpenPr::Unseen) => format!(
+            "none of the {} open pull requests listed is for it, and the list was cut off there",
+            crate::repo::FETCH_CEILING
+        ),
+        Ok(OpenPr::Unavailable) => "the pull request lookup failed".to_string(),
+        Err(e) => e.to_string(),
+    };
+    log!("  left #{issue} open: {why}");
+    stopped.push(format!("#{issue} was not closed: {why}"));
+    false
 }
 
 // ---------------------------------------------------------------------------

@@ -2448,10 +2448,23 @@ impl Repo {
         Ok(Some(tip))
     }
 
-    /// Refused if a pull request is open from `origin/<branch>`. See
-    /// `open_pr_from`.
+    /// Refused if a pull request is open from `origin/<branch>`.
+    ///
+    /// Asked with `--state open` because `--state all` returns only the newest
+    /// pull requests, and enough closed ones push an older open one out.
+    /// Whatever a closed one holds, a force push would still move the head of
+    /// an open one.
     fn refuse_open_pr(&self, branch: &str, base: &str, ahead: usize) -> Result<()> {
-        if let Some(n) = self.open_pr_from(None, branch, &format!("origin/{branch}"))? {
+        let shown = format!("origin/{branch}");
+        let listed = self.gh(&[
+            "pr", "list", "--head", branch, "--state", "open", "--json", "number",
+        ]);
+        let Some(text) = self.pr_lookup(listed, &shown)? else {
+            return Ok(());
+        };
+        let open = serde_json::from_str::<Vec<BranchPr>>(text.trim())
+            .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
+        if let Some(n) = open.first().map(|pr| pr.number) {
             bail!(
                 "origin/{branch} already has {ahead} commit(s) that are not on {base}, and pull \
                  request #{n} is open from it. Rebuilding the branch would force push over that \
@@ -2461,8 +2474,13 @@ impl Repo {
         Ok(())
     }
 
-    /// Refused if a pull request is open from `branch` on the fork. See
-    /// `open_pr_from`.
+    /// Refused if a pull request is open from `branch` on the fork, into any
+    /// repository. A tip already on the base is no exception: the pull
+    /// request can be into another base.
+    ///
+    /// Asked of the fork's ref rather than with `gh pr list --head`, which
+    /// sees only one repository's pull requests and matches a branch of that
+    /// name on any fork.
     fn refuse_open_fork_pr(
         &self,
         fork: &Fork,
@@ -2471,20 +2489,45 @@ impl Repo {
         ahead: usize,
     ) -> Result<()> {
         let shown = format!("{branch} on the fork {}", fork.full_name);
-        let (pr, next) = if let Some(n) = self.open_pr_from(None, branch, &shown)? {
+        let name = fork.full_name.split_once('/').map_or("", |(_, name)| name);
+        let listed = self.gh(&[
+            "api",
+            "graphql",
+            "-f",
+            &format!("owner={}", fork.owner),
+            "-f",
+            &format!("name={name}"),
+            "-f",
+            &format!("ref=refs/heads/{branch}"),
+            "-f",
+            "query=query($owner: String!, $name: String!, $ref: String!) { repository(owner: \
+             $owner, name: $name) { parent { nameWithOwner } ref(qualifiedName: $ref) { \
+             associatedPullRequests(states: OPEN, first: 1) { nodes { number repository { \
+             nameWithOwner } } } } } }",
+            "--jq",
+            ".data.repository | {parent: .parent.nameWithOwner, open: \
+             .ref.associatedPullRequests.nodes[0]}",
+        ]);
+        let Some(text) = self.pr_lookup(listed, &shown)? else {
+            return Ok(());
+        };
+        let found = serde_json::from_str::<Value>(text.trim())
+            .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
+        let Some(n) = found["open"]["number"].as_i64() else {
+            return Ok(());
+        };
+        let into = found["open"]["repository"]["nameWithOwner"]
+            .as_str()
+            .unwrap_or_default();
+        let (pr, next) = if into == found["parent"].as_str().unwrap_or_default() {
             (
                 format!("#{n}"),
                 format!("Run `spar resume {n}` to continue it, or close it first."),
             )
-        } else if let Some(n) = self.open_pr_from(Some(&fork.full_name), branch, &shown)? {
-            // One into a branch of the fork itself is listed only on the fork,
-            // and is not one `spar resume` can take up.
-            (
-                format!("{}#{n}", fork.full_name),
-                "Close it first.".to_string(),
-            )
         } else {
-            return Ok(());
+            // Into the fork itself or another fork, which `spar resume` cannot
+            // take up.
+            (format!("{into}#{n}"), "Close it first.".to_string())
         };
         bail!(
             "the fork {} already has {branch} with {ahead} commit(s) that are not on {base}, and \
@@ -2494,35 +2537,19 @@ impl Repo {
         );
     }
 
-    /// The pull request open from `branch` in `repo`, or in this repository
-    /// when that is `None`. `shown` names the branch in the refusal a failed
-    /// lookup gives. Whatever a closed one holds, a force push would still
-    /// move the head of an open one. A tip already on the base is no
-    /// exception: the pull request can be into another base.
-    ///
-    /// Asked with `--state open` because `--state all` returns only the newest
-    /// pull requests, and enough closed ones push an older open one out.
-    ///
-    /// A failed lookup is refused too, unless gh cannot reach the repository
-    /// at all, in which case there is no pull request to move.
-    fn open_pr_from(&self, repo: Option<&str>, branch: &str, shown: &str) -> Result<Option<i64>> {
-        let mut args = vec!["pr", "list"];
-        if let Some(repo) = repo {
-            args.extend(["--repo", repo]);
-        }
-        args.extend(["--head", branch, "--state", "open", "--json", "number"]);
-        let listed = self.gh(&args);
-        let open = match listed {
-            Ok(text) => serde_json::from_str::<Vec<BranchPr>>(text.trim())
-                .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?,
+    /// What a lookup of the pull requests open from `shown` answered, or
+    /// nothing when gh cannot reach the repository at all, in which case
+    /// there is no pull request to move. Any other failure is refused.
+    fn pr_lookup(&self, listed: Result<String>, shown: &str) -> Result<Option<String>> {
+        match listed {
+            Ok(text) => Ok(Some(text)),
             Err(e) if self.gh_can_reach() => bail!(
                 "could not check whether a pull request is open from {shown}: {}. Refusing to \
                  force push over one that may be.",
                 e.last_line()
             ),
-            Err(_) => Vec::new(),
-        };
-        Ok(open.first().map(|pr| pr.number))
+            Err(_) => Ok(None),
+        }
     }
 
     fn refresh_issue_remote_ref(&self, branch: &str) -> Result<Option<String>> {

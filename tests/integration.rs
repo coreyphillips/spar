@@ -10086,24 +10086,13 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"state":"CLOSED"},{"number":71,"state":"OPEN"}]'
         exit 0
         ;;
-      "closed-and-open:pr list --head issue-42 --state open --json number" \
-      | "fork-closed-and-open:pr list --head issue-42 --state open --json number")
+      "closed-and-open:pr list --head issue-42 --state open --json number")
         printf '%s\n' '[{"number":71}]'
         exit 0
         ;;
       "fork-opened-during-implementation:pr list --head issue-42 --state all --json "* \
       | "fork-opened-during-retry:pr list --head issue-42 --state all --json "*)
         printf '%s\n' '[{"number":70,"state":"CLOSED"}]'
-        exit 0
-        ;;
-      "fork-opened-during-implementation:pr list --head issue-42 --state open --json "* \
-      | "fork-opened-during-retry:pr list --head issue-42 --state open --json "* \
-      | "fork-opened-in-fork:pr list --repo someone/project --head issue-42 --state open --json number")
-        if [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
-          printf '%s\n' '[{"number":71,"url":"https://github.com/example/project/pull/71","title":"Older export","baseRefName":"feat/old"}]'
-        else
-          printf '%s\n' '[]'
-        fi
         exit 0
         ;;
       "linked-other-base:pr list --state open --limit "*)
@@ -10216,6 +10205,26 @@ case "$1 $2" in
       fork-*) ;;
       *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
     esac
+    case "$*" in
+      *"owner=someone -f name=project -f ref=refs/heads/issue-42 "*associatedPullRequests*)
+        into=
+        case "${SPAR_CODE_MODE:-}" in
+          fork-closed-and-open) into=example/project ;;
+          fork-opened-during-implementation|fork-opened-during-retry) into=example/project ;;
+          fork-opened-in-fork) into=someone/project ;;
+          fork-opened-in-sibling) into=other/project ;;
+        esac
+        if [ "${SPAR_CODE_MODE:-}" != fork-closed-and-open ] && [ ! -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
+          into=
+        fi
+        if [ -n "$into" ]; then
+          printf '{"parent":"example/project","open":{"number":71,"repository":{"nameWithOwner":"%s"}}}\n' "$into"
+        else
+          printf '%s\n' '{"parent":"example/project","open":null}'
+        fi
+        exit 0
+        ;;
+    esac
     if [ "$2" = graphql ]; then
       printf '[{"nameWithOwner":"someone/project","owner":{"login":"someone"},"sshUrl":"%s","url":"%s"}]\n' \
         "$SPAR_CODE_DIR/fork.git" "$SPAR_CODE_DIR/fork.git"
@@ -10257,7 +10266,7 @@ case "$*" in
     touch "$SPAR_CODE_DIR/implemented"
     case "${SPAR_CODE_MODE:-}" in
       opened-during-implementation|publish-lookup-failure|crowded-out \
-      | fork-opened-during-implementation | fork-opened-in-fork)
+      | fork-opened-during-implementation | fork-opened-in-fork | fork-opened-in-sibling)
         touch "$SPAR_CODE_DIR/pr-71-opened" ;;
     esac
     printf 'CSV export\n' > export.txt
@@ -10930,6 +10939,26 @@ fn a_pull_request_opened_within_the_fork_is_not_published_over() {
     assert!(test.log("stages.log").contains("implement:"), "{said}");
     assert!(!said.contains("spar resume 71"), "{said}");
     assert_fork_pr_kept(&test, &fork, "someone/project#71", &before, &said);
+}
+
+/// As above, but #71 is into another fork, so neither this repository's nor
+/// the fork's pull requests list it.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_opened_into_another_fork_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = git(&test.fx.work, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    let fork = test.deny_origin_with_fork(&before);
+
+    let (ok, out, err) = test.run_issue(&[], "fork-opened-in-sibling");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!said.contains("spar resume 71"), "{said}");
+    assert_fork_pr_kept(&test, &fork, "other/project#71", &before, &said);
 }
 
 /// The fork's `issue-42` has a commit closed #70 holds, and #71 opens from it

@@ -6073,7 +6073,6 @@ impl Repo {
                 value
                     .get("baseRefName")
                     .and_then(Value::as_str)
-                    .map(str::trim)
                     .filter(|base| !base.is_empty())
                     .map(str::to_string)
             })

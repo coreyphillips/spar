@@ -150,6 +150,45 @@ pub fn review() -> Value {
     })
 }
 
+/// The prefix `review()` puts on each part of a bug report, which only an out
+/// of scope finding fills there.
+const ONLY_OUT_OF_SCOPE: &str = "Only when in_scope is false, null otherwise. ";
+
+/// `review()` for a pull request that has already merged.
+///
+/// Nothing gates a merge here, so the severities say how soon a defect wants
+/// fixing, and every finding that stands becomes an issue, so every finding
+/// carries the parts of one. Built from `review()` rather than beside it, so
+/// the two cannot drift apart on anything else.
+pub fn merged_review() -> Value {
+    let mut schema = review();
+    let Some(props) = schema.pointer_mut("/properties/findings/items/properties") else {
+        return schema;
+    };
+    props["severity"]["description"] = json!(
+        "blocking: a defect at HEAD worth fixing soon, such as wrong results, lost data, a crash, \
+         or a security hole. Confirm it before you say so. non-blocking: a real defect smaller \
+         than that. nit: style or taste."
+    );
+    props["file"]["description"] = json!(
+        "Path from the repository root, then :line or :first-last for the line at HEAD, as \
+         src/net.rs:88. Empty string if the finding is general."
+    );
+    props["in_scope"]["description"] = json!(
+        "False for a real defect at HEAD that this pull request did not bring in. Either way it \
+         is filed as an issue a maintainer has to read and triage, so the bar is a defect worth \
+         somebody stopping to fix, not an observation."
+    );
+    for part in ["problem", "reproduction", "impact", "expected"] {
+        let said = props[part]["description"].as_str().unwrap_or_default();
+        let said = said.strip_prefix(ONLY_OUT_OF_SCOPE).unwrap_or(said);
+        props[part]["description"] = json!(format!(
+            "Always fill this: every finding becomes an issue. {said}"
+        ));
+    }
+    schema
+}
+
 /// What the implementor reports back, and the pull request body it becomes.
 ///
 /// The body used to be one scraped `SUMMARY:` line under a `Closes #N`, which
@@ -974,6 +1013,7 @@ pub fn all() -> Vec<(&'static str, Value)> {
         ("triage", triage()),
         ("implementation", implementation()),
         ("review", review()),
+        ("merged_review", merged_review()),
         (
             "implementation_with_criteria",
             with_criteria(implementation(), CriteriaVoice::Author),
@@ -1055,6 +1095,34 @@ mod tests {
                 assert_eq!(props.len(), required.len(), "{path}: required has extras");
             }
         }
+    }
+
+    /// After the merge every finding becomes an issue, so every part of a bug
+    /// report is asked for, and nothing else about a finding changes.
+    #[test]
+    fn a_merged_review_asks_for_a_whole_report_on_every_finding() {
+        let merged = merged_review();
+        let plain = review();
+        let item = "/properties/findings/items";
+        for part in ["problem", "reproduction", "impact", "expected"] {
+            let said = merged
+                .pointer(&format!("{item}/properties/{part}/description"))
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(said.starts_with("Always fill this"), "{part}: {said}");
+            assert!(!said.contains(ONLY_OUT_OF_SCOPE.trim()), "{part}: {said}");
+        }
+        let severity = format!("{item}/properties/severity/description");
+        let said = merged.pointer(&severity).and_then(Value::as_str).unwrap();
+        assert!(!said.contains("should not merge"), "{said}");
+        assert_eq!(
+            plain.pointer(&format!("{item}/required")),
+            merged.pointer(&format!("{item}/required"))
+        );
+        assert_eq!(
+            plain.pointer(&format!("{item}/properties/severity/enum")),
+            merged.pointer(&format!("{item}/properties/severity/enum"))
+        );
     }
 
     /// Asked only when there are criteria, and then of both voices in the

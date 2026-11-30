@@ -3100,6 +3100,20 @@ pub fn file_followup(
     cfg: &Config,
     state: &mut IssueRun,
 ) -> Followup {
+    let found = format!("Found while working on #{source}.");
+    file_followup_found(repo, title, body, &found, cfg, state)
+}
+
+/// `file_followup`, with the line saying where it was found written by the
+/// caller, for a finding that was not found while working on a pull request.
+pub fn file_followup_found(
+    repo: &Repo,
+    title: &str,
+    body: &str,
+    found: &str,
+    cfg: &Config,
+    state: &mut IssueRun,
+) -> Followup {
     if repo.followups == Followups::None {
         return Followup::Dropped("follow-ups are off for this repository");
     }
@@ -3140,10 +3154,7 @@ pub fn file_followup(
     }
     // Not style::body: that is the budget for a pull request comment, read with
     // the diff in front of you. This is a work item somebody picks up cold.
-    let body = format!(
-        "{}\n\nFound while working on #{source}.",
-        style::issue_body(body, &repo.style)
-    );
+    let body = followup_body(body, found, &repo.style);
 
     if repo.followups == Followups::Local {
         return repo.append_local_followup(&title, &body);
@@ -3156,6 +3167,12 @@ pub fn file_followup(
             failed_followup(state, &e)
         }
     }
+}
+
+/// The body a follow-up is recorded with: the report, within the issue
+/// budget, then where it was found.
+pub fn followup_body(body: &str, found: &str, style: &Style) -> String {
+    format!("{}\n\n{found}", style::issue_body(body, style))
 }
 
 /// What happened to one finding on the way to the tracker.

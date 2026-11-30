@@ -24,6 +24,7 @@ pub mod proc;
 pub mod progress;
 pub mod repo;
 pub mod review;
+pub mod review_merged;
 pub mod review_only;
 pub mod schema;
 pub mod spend;

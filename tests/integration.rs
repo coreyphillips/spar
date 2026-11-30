@@ -7927,6 +7927,325 @@ fn a_recheck_without_a_posted_review_on_record_reviews_afresh() {
 }
 
 // ---------------------------------------------------------------------------
+// Reviewing after the merge
+// ---------------------------------------------------------------------------
+
+/// A fake `gh` for pull request `number`, reported in `state` with GitHub's
+/// compared base, head, and merge commit. `pr list` answers with
+/// `$SPAR_FAKE_MERGED`, and anything that would write fails the test.
+fn merged_gh(number: i64, state: &str, base: &str, head: &str, merge: &str) -> String {
+    format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$1 $2" in
+  "pr view") printf '%s\n' '{{"number":{number},"url":"https://github.com/example/project/pull/{number}","title":"PR {number}","body":"","headRefName":"feature-{number}","baseRefName":"main","state":"{state}","closingIssuesReferences":[],"isCrossRepository":false,"baseRefOid":"{base}","headRefOid":"{head}","mergeCommit":{{"oid":"{merge}"}},"mergedAt":"2026-11-29T05:21:19Z"}}' ;;
+  "pr list") printf '%s\n' "${{SPAR_FAKE_MERGED:-[]}}" ;;
+  "api repos/{{owner}}/{{repo}}/issues/{number}") printf 'pr\n' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    )
+}
+
+/// Pull request #5 squash merged into main, with a later commit on main after
+/// it: the seed it was compared against, its head, the commit it merged as,
+/// and where main is now.
+struct Merged {
+    seed: String,
+    head: String,
+    merge: String,
+    tip: String,
+}
+
+fn squash_merged(fx: &Fixture) -> Merged {
+    let rev = |what: &str| git(&fx.work, &["rev-parse", what]).trim().to_string();
+    let seed = rev("HEAD");
+    git(&fx.work, &["checkout", "-q", "-b", "feature-5"]);
+    commit(&fx.work, "lib.txt", "one\n", "add lib");
+    let head = rev("HEAD");
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+    commit(&fx.work, "lib.txt", "one\n", "add lib (#5)");
+    let merge = rev("HEAD");
+    commit(&fx.work, "later.txt", "later\n", "a later change");
+    let tip = rev("HEAD");
+    git(&fx.work, &["push", "-q", "origin", "main"]);
+    Merged {
+        seed,
+        head,
+        merge,
+        tip,
+    }
+}
+
+/// Both fake reviewers answer `answer`, and say what they were asked and
+/// which commit they were reading, in `prompts.txt` and `heads.txt`.
+fn merged_run(
+    fx: &Fixture,
+    args: &[&str],
+    answer: &str,
+    gh: &str,
+    env: &[(&str, &str)],
+) -> (bool, String, String) {
+    let (config, path) = brainstorm_commands(fx, "", "", gh);
+    let bin = fx.dir.join("fake-bin");
+    let prompts = fx.dir.join("prompts.txt");
+    let heads = fx.dir.join("heads.txt");
+    let script = format!(
+        "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" >> '{}'\ngit rev-parse \
+         HEAD >> '{}'\nprintf '%s\\n' '{answer}'\n",
+        prompts.display(),
+        heads.display()
+    );
+    let mut agents = String::new();
+    for name in ["a", "b"] {
+        let agent = bin.join(format!("agent-{name}"));
+        executable(&agent, &script);
+        let command = serde_json::to_string(agent.to_str().unwrap()).unwrap();
+        agents.push_str(&format!(
+            "[agents.{name}]\ncommand = [{command}, \"{{prompt}}\"]\n\n"
+        ));
+    }
+    std::fs::write(&config, agents).unwrap();
+    let mut argv = vec!["--merged"];
+    argv.extend_from_slice(args);
+    review_run_configured(fx, &argv, &config, &path, env)
+}
+
+fn merged_record(fx: &Fixture, number: i64) -> Option<serde_json::Value> {
+    let path = fx
+        .work
+        .join(".spar")
+        .join("state")
+        .join(format!("merged-review-{number}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(serde_json::from_str(&text).expect("a merged review record"))
+}
+
+/// Nothing a review after the merge does goes on the pull request.
+fn wrote_to_github(log: &str) -> bool {
+    log.lines().any(|line| {
+        [
+            "pr comment",
+            "pr review",
+            "api -X",
+            "issue create",
+            "issue comment",
+        ]
+        .iter()
+        .any(|write| line.starts_with(write))
+    })
+}
+
+/// A finding both reviewers make about a merged pull request is recorded as a
+/// follow-up, read against main as it is now rather than as it was when the
+/// pull request merged, and the pull request itself is never written to.
+#[test]
+#[cfg(unix)]
+fn a_merged_pull_request_is_read_against_main_now_and_its_findings_recorded() {
+    let fx = repo("mergedreview");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        ONE_BLOCKER_REVIEW,
+        &merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge),
+        &[],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    assert!(out.contains("#5     reviewed"), "{out}");
+    let heads = std::fs::read_to_string(fx.dir.join("heads.txt")).unwrap();
+    assert!(
+        heads.lines().all(|line| line.trim() == m.tip),
+        "{heads}\nexpected every reviewer at {}",
+        m.tip
+    );
+    let prompts = std::fs::read_to_string(fx.dir.join("prompts.txt")).unwrap();
+    assert!(
+        prompts.contains(&format!("`git diff {} {}`", &m.seed[..7], &m.head[..7])),
+        "{prompts}"
+    );
+    assert!(
+        prompts.contains(&format!("merged as {}", &m.merge[..7])),
+        "{prompts}"
+    );
+
+    let queue = std::fs::read_to_string(fx.work.join(".spar").join("followups.md")).unwrap();
+    assert!(queue.contains("## Retry loop never terminates"), "{queue}");
+    assert!(
+        queue.contains(&format!(
+            "Found reviewing #5 after it merged, against `main` at {}; both reviewers raised \
+             this independently.",
+            &m.tip[..7]
+        )),
+        "{queue}"
+    );
+    assert!(
+        queue.contains(&format!("At `src/net.rs:88` in `main` at {}.", &m.tip[..7])),
+        "{queue}"
+    );
+
+    let record = merged_record(&fx, 5).expect("a record of the review");
+    assert_eq!(m.merge, record["merge_commit"]);
+    assert_eq!(m.tip, record["read_at"]);
+    assert_eq!("main", record["base"]);
+    assert_eq!(1, record["findings"].as_array().unwrap().len());
+    assert_eq!(
+        "note: Retry loop never terminates",
+        record["recorded"][0].as_str().unwrap()
+    );
+
+    // The head was held only while it was read, and the checkout is gone.
+    assert_eq!(
+        "",
+        git(&fx.work, &["for-each-ref", "refs/spar/"]).trim(),
+        "{out}"
+    );
+    assert_eq!(
+        1,
+        git(&fx.work, &["worktree", "list"]).lines().count(),
+        "{out}"
+    );
+}
+
+/// A dry run records nothing and leaves no record, so a sweep still takes it,
+/// and keeps what it would have recorded as a queue `spar followup` can file.
+#[test]
+#[cfg(unix)]
+fn a_dry_run_after_the_merge_records_nothing_and_keeps_a_queue() {
+    let fx = repo("mergeddry");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5", "--dry-run"],
+        ONE_BLOCKER_REVIEW,
+        &merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge),
+        &[],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    assert!(out.contains("would record"), "{out}");
+    assert!(!fx.work.join(".spar").join("followups.md").exists());
+    assert!(merged_record(&fx, 5).is_none());
+    let draft = fx.work.join(".spar").join("reviews").join("merged-5.md");
+    let saved = std::fs::read_to_string(&draft).unwrap();
+    assert!(saved.contains("## Retry loop never terminates"), "{saved}");
+    assert!(out.contains("spar followup --file"), "{out}");
+}
+
+/// Two reviewers that find nothing leave a clean result, a record, and no
+/// follow-ups.
+#[test]
+#[cfg(unix)]
+fn a_merged_pull_request_with_nothing_still_wrong_is_clean() {
+    let fx = repo("mergedclean");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        CLEAN_REVIEW,
+        &merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge),
+        &[],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    assert!(out.contains("#5     clean"), "{out}");
+    assert!(out.contains("nothing still wrong"), "{out}");
+    assert!(!fx.work.join(".spar").join("followups.md").exists());
+    assert!(merged_record(&fx, 5).is_some());
+}
+
+/// With no numbers it takes the most recently merged, and passes over one a
+/// review after the merge already recorded.
+#[test]
+#[cfg(unix)]
+fn a_sweep_of_merged_pull_requests_skips_what_it_already_read() {
+    let fx = repo("mergedsweep");
+    let m = squash_merged(&fx);
+    let state = fx.work.join(".spar").join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("merged-review-6.json"),
+        r#"{"version":1,"merge_commit":"x","base":"main","read_at":"y","reviewed_at":"2026-11-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let listed = r#"[{"number":6,"mergedAt":"2026-11-29T06:00:00Z"},{"number":5,"mergedAt":"2026-11-29T05:21:19Z"}]"#;
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &[],
+        CLEAN_REVIEW,
+        &merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge),
+        &[("SPAR_FAKE_MERGED", listed)],
+    );
+
+    assert!(ok, "{out}");
+    assert!(log.contains("pr list --state merged --base main"), "{log}");
+    assert!(
+        out.contains("1 merged PR(s) already reviewed after merging, skipped"),
+        "{out}"
+    );
+    assert!(out.contains("#5     clean"), "{out}");
+    assert!(!out.contains("#6 "), "{out}");
+    assert!(!log.contains("pr view 6"), "{log}");
+}
+
+/// A plain review of a merged pull request says how to review it after the
+/// merge, and `--merged` on one still open says how to review it as it is.
+#[test]
+#[cfg(unix)]
+fn the_wrong_kind_of_review_says_which_one_to_run() {
+    let fx = repo("mergedwrongkind");
+    let m = squash_merged(&fx);
+
+    let (ok, out, _) = review_run(
+        &fx,
+        &["5"],
+        CLEAN_REVIEW,
+        CLEAN_REVIEW,
+        &merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge),
+    );
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("PR #5 is merged. `spar review 5 --merged` reviews what it landed"),
+        "{out}"
+    );
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        CLEAN_REVIEW,
+        &merged_gh(5, "OPEN", &m.seed, &m.head, &m.merge),
+        &[],
+    );
+    assert!(!ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    assert!(
+        out.contains("PR #5 is open, not merged. `spar review 5` reviews it as it stands"),
+        "{out}"
+    );
+    assert!(!fx.dir.join("prompts.txt").exists(), "{out}");
+}
+
+/// `--merged` posts nothing, so the flags that shape what is posted are
+/// refused rather than ignored.
+#[test]
+fn merged_refuses_the_flags_that_shape_a_posted_review() {
+    let fx = repo("mergedflags");
+    for flag in ["--verdict", "--recheck"] {
+        let (ok, _, err) = spar(&["review", "5", "--merged", flag], &fx.work);
+        assert!(!ok, "{flag}");
+        assert!(err.contains("cannot be used with"), "{flag}: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Listening
 // ---------------------------------------------------------------------------
 

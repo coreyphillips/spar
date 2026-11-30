@@ -165,7 +165,7 @@ pub fn review_pr(
     }
 }
 
-fn failed_run(pr_number: i64, e: crate::error::SparError) -> IssueRun {
+pub(crate) fn failed_run(pr_number: i64, e: crate::error::SparError) -> IssueRun {
     let mut state = IssueRun::new(pr_number, format!("PR #{pr_number}"));
     state.status = Status::Error;
     state.notes.push(e.to_string());
@@ -174,7 +174,7 @@ fn failed_run(pr_number: i64, e: crate::error::SparError) -> IssueRun {
 
 /// The base a pull request is reviewed against: its own, or the configured one
 /// when GitHub did not say.
-fn base_of(cfg: &Config, pr: &PrView) -> String {
+pub(crate) fn base_of(cfg: &Config, pr: &PrView) -> String {
     if pr.base_ref_name.trim().is_empty() {
         cfg.base_branch().to_string()
     } else {
@@ -190,6 +190,12 @@ fn review_inner(
     opts: ReviewOpts,
 ) -> Result<IssueRun> {
     let pr: PrView = repo.pr_view(pr_number)?;
+    if pr.is_merged() {
+        return Err(spar_err!(
+            "PR #{pr_number} is merged. `spar review {pr_number} --merged` reviews what it landed \
+             and records what is still wrong"
+        ));
+    }
     if !pr.is_open() {
         return Err(spar_err!("PR #{pr_number} is {}", pr.state.to_lowercase()));
     }
@@ -314,7 +320,7 @@ fn run_phases(
     finish(repo, pr, state, &judged, &inline, by_agent.len(), reviewed)
 }
 
-fn names_of(agents: &[Agent]) -> String {
+pub(crate) fn names_of(agents: &[Agent]) -> String {
     agents
         .iter()
         .map(Agent::name)
@@ -326,7 +332,7 @@ fn names_of(agents: &[Agent]) -> String {
 /// the change, as every pass that judges the branch is handed them. The
 /// reviewer is asked whether the change does what it claims, and both halves
 /// of that question were once missing from the prompt.
-fn context_for(cfg: &Config, repo: &Repo, pr: &PrView) -> String {
+pub(crate) fn context_for(cfg: &Config, repo: &Repo, pr: &PrView) -> String {
     let linked = pr.closing_issues_references.first().map(|r| r.number);
     let (issue_body, issue_url) = match linked.map(|n| repo.read_issue(n)) {
         Some(Ok(issue)) => {
@@ -357,7 +363,7 @@ fn context_for(cfg: &Config, repo: &Repo, pr: &PrView) -> String {
 /// the result and is said loudly. One reviewer failing is a degraded review,
 /// not a dead one, but the report has to say so rather than quietly halving
 /// the coverage the whole design rests on.
-fn collect_answers<T>(
+pub(crate) fn collect_answers<T>(
     results: Vec<(String, Result<T>)>,
     state: &mut IssueRun,
     number: i64,
@@ -400,7 +406,7 @@ fn collect_answers<T>(
 /// first look and the second, which differ only in where the findings came
 /// from.
 #[allow(clippy::too_many_arguments)]
-fn cross_check(
+pub(crate) fn cross_check(
     agents: &[Agent],
     cfg: &Config,
     repo: &Repo,
@@ -440,7 +446,7 @@ fn cross_check(
 /// have done in its place. A file one of them created is judged here instead,
 /// where nobody is still using it: moved out of the checkout and kept, after
 /// which everything else is compared as strictly as before.
-fn settle(
+pub(crate) fn settle(
     repo: &Repo,
     work_dir: &Path,
     checkpoint: &WorktreeCheckpoint,
@@ -455,7 +461,7 @@ fn settle(
 }
 
 /// Findings both reviewers reached on their own, matched by finding key.
-fn corroborate(by_agent: &[(String, Vec<Finding>)]) -> Vec<Judged> {
+pub(crate) fn corroborate(by_agent: &[(String, Vec<Finding>)]) -> Vec<Judged> {
     let mut judged: Vec<Judged> = Vec::new();
 
     for (name, findings) in by_agent {
@@ -982,7 +988,7 @@ fn put_away(
     Ok(moved_run(state, note))
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
@@ -1320,7 +1326,7 @@ fn finding_line(j: &Judged, style: &Style, on_its_line: bool) -> String {
 }
 
 /// The tag that says how many reviewers stand behind a point.
-fn attestation(standing: Standing) -> &'static str {
+pub(crate) fn attestation(standing: Standing) -> &'static str {
     match standing {
         Standing::Corroborated => " [both]",
         Standing::Unverified => " [one reviewer only]",
@@ -1357,7 +1363,11 @@ fn severity_sections(judged: &[Judged], style: &Style, placed: &[usize]) -> Vec<
 
 /// What the two still disagree about, with both sides of the argument, or
 /// nothing when they agree. A point at `placed` has both sides on its line.
-fn disputed_section(judged: &[Judged], style: &Style, placed: &[usize]) -> Option<String> {
+pub(crate) fn disputed_section(
+    judged: &[Judged],
+    style: &Style,
+    placed: &[usize],
+) -> Option<String> {
     let lines: Vec<String> = judged
         .iter()
         .enumerate()
@@ -1387,7 +1397,7 @@ fn disputed_section(judged: &[Judged], style: &Style, placed: &[usize]) -> Optio
 }
 
 /// "s" unless there is exactly one of the thing.
-fn plural(n: usize) -> &'static str {
+pub(crate) fn plural(n: usize) -> &'static str {
     if n == 1 {
         ""
     } else {

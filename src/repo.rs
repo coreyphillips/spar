@@ -18,7 +18,8 @@ use crate::config::{CheckCommand, Config, Drafts, Followups, StateStore};
 use crate::error::Result;
 use crate::model::{
     Contested, ContestedItem, Followup, InlineComment, Issue, IssueRef, ItemKind, LiveHead,
-    PersistedState, PrRef, PrRow, PrSweepRow, PrView, PR_SWEEP_FIELDS,
+    MergeFacts, MergedReviewRecord, PersistedState, PrRef, PrRow, PrSweepRow, PrView,
+    MERGED_PR_FIELDS, PR_SWEEP_FIELDS,
 };
 use crate::proc::{self, ExecOpts};
 use crate::style::{self, Style};
@@ -251,6 +252,47 @@ pub struct ReadCheckout<'a> {
 impl ReadCheckout<'_> {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// What the checkout held once it was set up. `None` for the shared
+    /// checkout, which is never removed and so is never held to one.
+    pub(crate) fn checkpoint(&self) -> Option<&WorktreeCheckpoint> {
+        self.checkpoint.as_ref()
+    }
+}
+
+/// What a merged pull request landed, with a read-only checkout of its base
+/// branch as it is now to read it in.
+///
+/// The checkout is the base as it stands, not the merge commit, because what
+/// gets filed is what is wrong now: a defect the pull request brought in that a
+/// later commit fixed is not one. The range is the diff GitHub showed for the
+/// pull request, from where it branched to its head, which is the same thing
+/// whether it was merged, squashed, or rebased.
+pub struct Landed<'a> {
+    pub checkout: ReadCheckout<'a>,
+    /// The ref the checkout is at, as `origin/main`.
+    pub base_ref: String,
+    /// The commit `base_ref` was at when it was checked out.
+    pub tip: String,
+    /// Where the pull request branched from its base.
+    pub fork: String,
+    /// The pull request's head.
+    pub head: String,
+    /// The commit it merged as.
+    pub merge: String,
+    repo: &'a Repo,
+    /// The ref holding the head while the reviewers read it.
+    held: String,
+}
+
+impl Drop for Landed<'_> {
+    fn drop(&mut self) {
+        // Deleted only while it still names the head it was fetched as, so a
+        // ref something else moved meanwhile is left alone.
+        let _ = self
+            .repo
+            .git_try(&["update-ref", "-d", &self.held, &self.head]);
     }
 }
 
@@ -3298,6 +3340,18 @@ impl Repo {
         let Some(head) = resolve_optional_commit(&self.root, "HEAD")? else {
             return Ok(shared());
         };
+        self.isolated_read_checkout(label, &head, "HEAD")
+    }
+
+    /// A checkout of `commit` for calls that only read, made fresh for them
+    /// whatever `[loop] worktrees` says, since the shared checkout is not at
+    /// that commit. `named` is what the error calls it.
+    fn isolated_read_checkout(
+        &self,
+        label: &str,
+        commit: &str,
+        named: &str,
+    ) -> Result<ReadCheckout<'_>> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -3317,10 +3371,10 @@ impl Repo {
                 .map_err(|e| spar_err!("could not create {}: {e}", parent.display()))?;
         }
         let path_str = path.display().to_string();
-        self.git(&["worktree", "add", "--detach", &path_str, &head])
+        self.git(&["worktree", "add", "--detach", &path_str, commit])
             .map_err(|e| {
                 spar_err!(
-                    "could not check HEAD out for the {label}: {}",
+                    "could not check {named} out for the {label}: {}",
                     e.last_line()
                 )
             })?;
@@ -3364,6 +3418,123 @@ impl Repo {
             return;
         }
         self.discard_read_checkout(path);
+    }
+
+    /// Fetch what a merged pull request landed, and check its base out as it
+    /// is now. See [`Landed`].
+    pub fn landed(&self, number: i64, base: &str, facts: &MergeFacts) -> Result<Landed<'_>> {
+        let merge = facts
+            .merge_oid()
+            .ok_or_else(|| spar_err!("GitHub did not say which commit PR #{number} merged as"))?
+            .to_string();
+        let head = facts.head_ref_oid.trim().to_string();
+        let compared = facts.base_ref_oid.trim().to_string();
+        if head.is_empty() || compared.is_empty() {
+            bail!(
+                "GitHub did not say which commits PR #{number} compared, so what it changed \
+                 cannot be read"
+            );
+        }
+        let tracking = format!("refs/remotes/origin/{base}");
+        let refspec = format!("+refs/heads/{base}:{tracking}");
+        self.git(&["fetch", "--no-tags", "origin", &refspec])
+            .map_err(|e| {
+                spar_err!(
+                    "could not fetch {base} from origin to read PR #{number} against: {}",
+                    e.last_line()
+                )
+            })?;
+        let held = merged_ref(number);
+        let head_spec = format!("+refs/pull/{number}/head:{held}");
+        self.git(&["fetch", "--no-tags", "origin", &head_spec])
+            .map_err(|e| {
+                spar_err!(
+                    "could not fetch the head of PR #{number}: {}",
+                    e.last_line()
+                )
+            })?;
+        let forget = |e| {
+            let _ = self.git_try(&["update-ref", "-d", &held]);
+            e
+        };
+        let (tip, fork) = self
+            .landed_range(number, base, &tracking, &held, &head, &compared, &merge)
+            .map_err(forget)?;
+        let checkout = self
+            .isolated_read_checkout(
+                &format!("review of PR #{number} after it merged"),
+                &tip,
+                &format!("origin/{base}"),
+            )
+            .map_err(forget)?;
+        Ok(Landed {
+            checkout,
+            base_ref: format!("origin/{base}"),
+            tip,
+            fork,
+            head,
+            merge,
+            repo: self,
+            held,
+        })
+    }
+
+    /// Where `base` is now, and where the pull request branched from it,
+    /// once the commits GitHub named are known to be the ones fetched.
+    #[allow(clippy::too_many_arguments)]
+    fn landed_range(
+        &self,
+        number: i64,
+        base: &str,
+        tracking: &str,
+        held: &str,
+        head: &str,
+        compared: &str,
+        merge: &str,
+    ) -> Result<(String, String)> {
+        let fetched = self
+            .git(&["rev-parse", "--verify", &format!("{held}^{{commit}}")])?
+            .trim()
+            .to_string();
+        if !fetched.eq_ignore_ascii_case(head) {
+            bail!(
+                "refs/pull/{number}/head gave {} where the pull request says {}, so nothing was \
+                 read",
+                short_oid(&fetched),
+                short_oid(head)
+            );
+        }
+        let tip = self
+            .git(&["rev-parse", "--verify", &format!("{tracking}^{{commit}}")])?
+            .trim()
+            .to_string();
+        if resolve_optional_commit(&self.root, merge)?.is_none()
+            || !is_ancestor(&self.root, merge, &tip)?
+        {
+            bail!(
+                "PR #{number} merged as {}, which origin/{base} does not contain, so there is \
+                 nothing of it to read there",
+                short_oid(merge)
+            );
+        }
+        if resolve_optional_commit(&self.root, compared)?.is_none() {
+            bail!(
+                "GitHub compared PR #{number} against {}, which this clone does not have, so what \
+                 it changed cannot be read",
+                short_oid(compared)
+            );
+        }
+        let fork = self
+            .git(&["merge-base", compared, head])
+            .map_err(|e| {
+                spar_err!(
+                    "could not find where PR #{number} branched from {base}: {}",
+                    e.last_line()
+                )
+            })?
+            .trim()
+            .to_string();
+        Ok((tip, fork))
     }
 
     fn discard_read_checkout(&self, path: &Path) {
@@ -5817,6 +5988,51 @@ impl Repo {
         serde_json::from_str(&text).map_err(|e| spar_err!("unexpected shape for PR #{number}: {e}"))
     }
 
+    /// `pr_view`, with how the pull request merged, in one call.
+    pub fn merged_pr_view(&self, number: i64) -> Result<(PrView, MergeFacts)> {
+        let text = self.gh(&[
+            "pr",
+            "view",
+            &number.to_string(),
+            "--json",
+            MERGED_PR_FIELDS,
+        ])?;
+        let shape = |e| spar_err!("unexpected shape for PR #{number}: {e}");
+        let pr: PrView = serde_json::from_str(&text).map_err(shape)?;
+        let facts: MergeFacts = serde_json::from_str(&text).map_err(shape)?;
+        Ok((pr, facts))
+    }
+
+    /// Pull requests merged into `base`, most recently merged first, from
+    /// `min_number` upward.
+    ///
+    /// Newest first rather than lowest numbered, unlike the open lists: what
+    /// merged last is what is most likely still as it landed, and a sweep that
+    /// records what it read walks back from there one run at a time.
+    pub fn list_merged_prs(&self, base: &str, min_number: i64) -> Result<Vec<i64>> {
+        let text = self.gh(&[
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--base",
+            base,
+            "--limit",
+            &FETCH_CEILING.to_string(),
+            "--json",
+            "number,mergedAt",
+        ])?;
+        let rows: Vec<MergedRow> = serde_json::from_str(text.trim())
+            .map_err(|e| spar_err!("unexpected shape for the merged pull requests: {e}"))?;
+        if rows.len() >= FETCH_CEILING {
+            crate::log!(
+                "more than {FETCH_CEILING} merged PRs; only the {FETCH_CEILING} GitHub listed \
+                 were considered."
+            );
+        }
+        Ok(newest_merged(rows, min_number))
+    }
+
     fn try_pr_state(&self, number: i64) -> Result<String> {
         let text = self.gh(&["pr", "view", &number.to_string(), "--json", "state"])?;
         serde_json::from_str::<Value>(text.trim())
@@ -6762,6 +6978,47 @@ impl Repo {
         record: &crate::model::ReviewRecord,
     ) -> Result<()> {
         write_json_atomic(&self.review_record_path(number), record)
+    }
+
+    /// Where a review after the merge records what it read. Not `review-N`,
+    /// which a second look reads, and not a prefix `clean --pr-state` removes:
+    /// the pull request is finished by definition, and losing the record would
+    /// have the next sweep read it again.
+    pub fn merged_review_record_path(&self, number: i64) -> PathBuf {
+        self.root
+            .join(STATE_DIR)
+            .join("state")
+            .join(format!("merged-review-{number}.json"))
+    }
+
+    pub fn read_merged_review_record(&self, number: i64) -> Option<MergedReviewRecord> {
+        let path = self.merged_review_record_path(number);
+        let text = std::fs::read_to_string(&path).ok()?;
+        match serde_json::from_str(&text) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                logdim!("could not read {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    pub fn write_merged_review_record(
+        &self,
+        number: i64,
+        record: &MergedReviewRecord,
+    ) -> Result<()> {
+        write_json_atomic(&self.merged_review_record_path(number), record)
+    }
+
+    /// Where a dry run of a review after the merge keeps what it would have
+    /// recorded, in the follow-up queue's shape so `spar followup --file` can
+    /// work it without the review being paid for again.
+    pub fn merged_review_draft_path(&self, number: i64) -> PathBuf {
+        self.root
+            .join(STATE_DIR)
+            .join("reviews")
+            .join(format!("merged-{number}.md"))
     }
 
     /// Append a follow-up to a local note instead of the tracker.
@@ -9725,6 +9982,48 @@ pub struct BranchRecord {
 /// than `refs/heads/` so it can never be mistaken for a branch, or pushed.
 pub fn review_ref(number: i64) -> String {
     format!("refs/spar/pr-{number}")
+}
+
+/// Where a merged pull request's head is held while it is read. Apart from
+/// `review_ref`, whose deletion checks are about a review checkout of the head
+/// itself, which a review after the merge never makes.
+pub fn merged_ref(number: i64) -> String {
+    format!("refs/spar/merged-{number}")
+}
+
+fn short_oid(oid: &str) -> &str {
+    oid.get(..7).unwrap_or(oid)
+}
+
+/// One row of `gh pr list --state merged --json number,mergedAt`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergedRow {
+    number: i64,
+    #[serde(default)]
+    merged_at: Option<String>,
+}
+
+/// The numbers, most recently merged first, from `min_number` upward. A row
+/// with no merge time sorts last rather than being dropped: GitHub listed it as
+/// merged. The time is GitHub's one RFC 3339 shape, so it orders as a string.
+fn newest_merged(mut rows: Vec<MergedRow>, min_number: i64) -> Vec<i64> {
+    let found = rows.len();
+    if min_number > 0 {
+        rows.retain(|r| r.number >= min_number);
+        let skipped = found - rows.len();
+        if skipped > 0 {
+            crate::log!("{skipped} merged PRs below #{min_number} skipped");
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.merged_at
+            .as_deref()
+            .unwrap_or("")
+            .cmp(a.merged_at.as_deref().unwrap_or(""))
+            .then(b.number.cmp(&a.number))
+    });
+    rows.into_iter().map(|r| r.number).collect()
 }
 
 pub fn is_finished(state: &str) -> bool {
@@ -13096,9 +13395,43 @@ mod review_record_tests {
             "pr-.json",
             "pr-12.json.tmp",
             "pr-x.json",
+            // A review after the merge is about a finished pull request by
+            // definition. Pruning it would have the next sweep read it again.
+            "merged-review-12.json",
         ] {
             assert_eq!(None, state_file_number(shared), "{shared}");
         }
+    }
+
+    #[test]
+    fn merged_pull_requests_come_newest_merged_first_above_the_floor() {
+        let rows: Vec<MergedRow> = serde_json::from_value(json!([
+            {"number": 10, "mergedAt": "2026-11-01T00:00:00Z"},
+            {"number": 30, "mergedAt": "2026-11-03T00:00:00Z"},
+            {"number": 20, "mergedAt": "2026-11-05T00:00:00Z"},
+            {"number": 40, "mergedAt": null},
+            {"number": 5, "mergedAt": "2026-11-09T00:00:00Z"},
+        ]))
+        .unwrap();
+        assert_eq!(vec![20, 30, 10, 40], newest_merged(rows.clone(), 10));
+        assert_eq!(vec![5, 20, 30, 10, 40], newest_merged(rows, 0));
+    }
+
+    #[test]
+    fn merge_facts_read_the_commit_a_pull_request_merged_as() {
+        let facts: MergeFacts = serde_json::from_value(json!({
+            "state": "MERGED",
+            "baseRefOid": "aaa",
+            "headRefOid": "bbb",
+            "mergeCommit": {"oid": "ccc"},
+            "mergedAt": "2026-11-29T05:21:19Z"
+        }))
+        .unwrap();
+        assert_eq!(Some("ccc"), facts.merge_oid());
+        assert_eq!("aaa", facts.base_ref_oid);
+        let open: MergeFacts =
+            serde_json::from_value(json!({"state": "OPEN", "mergeCommit": null})).unwrap();
+        assert_eq!(None, open.merge_oid());
     }
 
     #[test]

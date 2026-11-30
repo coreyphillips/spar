@@ -1539,7 +1539,10 @@ earlier run.
 **Merge authority.** Two models agreeing is not the same as being right, and
 neither carries the consequences. `--auto-merge` is off by default; the terminal
 state is "approved, ready for a human to merge". Branch protection on the target
-repo should be considered required, not optional, if you turn it on.
+repo should be considered required, not optional, if you turn it on. When spar
+does merge, it merges only the head it reviewed, into the base it reviewed
+against: a pull request pushed to or retargeted since then stops the run
+unmerged.
 
 **A claim nothing else checks.** Every claim an agent makes is checked
 mechanically where it can be, and "I ran the tests" was the exception: the

@@ -1932,11 +1932,6 @@ fn unresolved_note(left: usize) -> String {
     }
 }
 
-/// End the run on a pass: post, persist, leave draft, and merge if asked.
-///
-/// Extracted because the closing pass ends the same way a round does. Written
-/// twice, the two would drift, and the half that drifted would be the one that
-/// merges.
 fn ensure_reviewed_head(pr_number: i64, reviewed_head: &str, live_head: &str) -> Result<()> {
     if live_head == reviewed_head {
         return Ok(());
@@ -1946,6 +1941,40 @@ fn ensure_reviewed_head(pr_number: i64, reviewed_head: &str, live_head: &str) ->
     ))
 }
 
+/// Refuse to merge a pull request that no longer targets the base it was
+/// reviewed against.
+///
+/// A retarget leaves the head where it was, so the head check passes, while
+/// the diff that would land is not the one the review read. `gh pr merge` can
+/// pin the head and has nothing that pins the base, so the base is read and
+/// compared instead.
+fn ensure_reviewed_base(
+    pr_number: i64,
+    reviewed_base: &str,
+    live_base: Result<String>,
+) -> Result<()> {
+    let live_base = live_base.map_err(|e| {
+        e.with_message(format!(
+            "could not confirm PR #{pr_number} still targets `{reviewed_base}`, the base it \
+             was reviewed against: {}. Refusing to merge it.",
+            e.last_line()
+        ))
+    })?;
+    if live_base == reviewed_base {
+        return Ok(());
+    }
+    Err(spar_err!(
+        "PR #{pr_number} targets `{live_base}`, not `{reviewed_base}`, the base it was reviewed \
+         against. Refusing to merge it. Retarget it to `{reviewed_base}`, or run `spar resume \
+         {pr_number} --base {live_base}` to review it against `{live_base}`."
+    ))
+}
+
+/// End the run on a pass: post, persist, leave draft, and merge if asked.
+///
+/// Extracted because the closing pass ends the same way a round does. Written
+/// twice, the two would drift, and the half that drifted would be the one that
+/// merges.
 #[allow(clippy::too_many_arguments)]
 fn approve(
     cfg: &Config,
@@ -1959,6 +1988,16 @@ fn approve(
 ) -> Result<()> {
     let live_head = repo.pr_head_oid(ctx.pr_number)?;
     ensure_reviewed_head(ctx.pr_number, published_head, &live_head)?;
+    let reviewed_base = cfg.base_branch();
+    if cfg.loop_cfg.auto_merge {
+        // Before anything is posted, so a refusal leaves the pull request as
+        // it was rather than announced as approved and out of draft.
+        ensure_reviewed_base(
+            ctx.pr_number,
+            reviewed_base,
+            repo.pr_base_ref(ctx.pr_number),
+        )?;
+    }
     state.status = Status::Approved;
     persist(
         repo,
@@ -1993,6 +2032,12 @@ fn approve(
                 ctx.work_dir.display()
             );
         }
+        // Again as late as it can be read: nothing in the merge itself pins it.
+        ensure_reviewed_base(
+            ctx.pr_number,
+            reviewed_base,
+            repo.pr_base_ref(ctx.pr_number),
+        )?;
         repo.merge_pr_at_head(ctx.pr_number, published_head, released)?;
         state.status = Status::Merged;
         repo.clear_state(ctx.pr_number); // nothing left to resume
@@ -4661,6 +4706,29 @@ mod tests {
         assert!(ensure_reviewed_head(36, "abc123", "abc123").is_ok());
         let error = ensure_reviewed_head(36, "abc123", "def456").unwrap_err();
         assert!(error.to_string().contains("unread head"));
+    }
+
+    #[test]
+    fn merging_refuses_a_base_other_than_the_reviewed_one() {
+        assert!(ensure_reviewed_base(71, "main", Ok("main".into())).is_ok());
+
+        let moved = ensure_reviewed_base(71, "main", Ok("feat/old".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            moved.contains("PR #71 targets `feat/old`, not `main`"),
+            "{moved}"
+        );
+        assert!(moved.contains("Refusing to merge it."), "{moved}");
+
+        let unread = ensure_reviewed_base(71, "main", Err(spar_err!("HTTP 502: Bad Gateway")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unread.contains("could not confirm PR #71 still targets `main`"),
+            "{unread}"
+        );
+        assert!(unread.contains("HTTP 502: Bad Gateway"), "{unread}");
     }
 
     /// Custody is decided on what git says, not on the call returning.

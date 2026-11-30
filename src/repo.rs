@@ -6064,6 +6064,22 @@ impl Repo {
         Ok(oid)
     }
 
+    /// The branch a pull request targets now.
+    pub fn pr_base_ref(&self, number: i64) -> Result<String> {
+        let text = self.gh(&["pr", "view", &number.to_string(), "--json", "baseRefName"])?;
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("baseRefName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|base| !base.is_empty())
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| spar_err!("could not read the base branch for PR #{number}"))
+    }
+
     /// Where a pull request's head stands now: what GitHub's pull request
     /// names, and, for a branch in this repository, where `origin` has the
     /// branch. The two differ until GitHub catches up with a push.

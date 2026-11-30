@@ -21,6 +21,7 @@ use crate::proc::{self, ExecOpts};
 use crate::progress::Progress;
 use crate::repo::{OpenPr, Repo, WriteSummary};
 use crate::review;
+use crate::review_merged;
 use crate::review_only;
 use crate::spend;
 use crate::split;
@@ -226,15 +227,26 @@ pub enum Command {
     ///
     /// Both agents review independently, then rule on each other's findings,
     /// then answer the objections. Nothing is committed, pushed, or merged.
+    /// With --merged it reviews pull requests that already merged, and what
+    /// is still wrong becomes follow-ups rather than a comment.
     Review {
         /// Pull request numbers. An issue number resolves to its open PR.
-        /// Omit to take every open PR, up to --limit.
+        /// Omit to take every open PR, up to --limit, or with --merged the
+        /// most recently merged that were not reviewed that way yet.
         items: Vec<i64>,
         #[command(flatten)]
         common: Common,
-        /// Print the review instead of posting it.
+        /// Print the review instead of posting it. With --merged, print what
+        /// would be recorded and save it for `spar followup --file`.
         #[arg(long)]
         dry_run: bool,
+        /// Review pull requests that have already merged. Each is read against
+        /// its base branch as it is now, so only what is still wrong counts,
+        /// and that is recorded the way `followups` says: an issue, a note in
+        /// .spar/followups.md, or nothing. Nothing is posted on the pull
+        /// request.
+        #[arg(long, conflicts_with_all = ["verdict", "recheck"])]
+        merged: bool,
         /// Adjudication passes. 1 is two independent reviews with no
         /// cross-checking, 2 adds it, 3 adds a rebuttal on what they dispute.
         #[arg(long)]
@@ -515,6 +527,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
             items,
             common,
             dry_run,
+            merged,
             max_rounds,
             verdict,
             recheck,
@@ -524,6 +537,9 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 ..Overrides::default()
             };
             let (cfg, repo, agents) = prepare(&common, Some(overrides))?;
+            if merged {
+                return cmd_review_merged(&agents, &cfg, &repo, items, common.limit, dry_run);
+            }
             let numbers = if items.is_empty() {
                 let found = repo.list_open_prs(common.limit, cfg.loop_cfg.min_number)?;
                 if found.is_empty() {
@@ -2092,6 +2108,68 @@ fn cmd_answer(common: &Common, items: Vec<i64>, dry_run: bool, again: bool) -> R
         .map(|number| answer::answer_issue(&agents, &cfg, &repo, *number, &mode))
         .collect();
     Ok(report(&results, &cfg, &repo))
+}
+
+/// `spar review --merged`: review pull requests that already merged.
+///
+/// Named ones are read whatever their record says, since naming one is asking.
+/// With none named it takes the most recently merged into the base that have
+/// no record of a review after the merge, so a sweep run again walks further
+/// back instead of reading the same ones.
+fn cmd_review_merged(
+    agents: &[Agent],
+    cfg: &Config,
+    repo: &Repo,
+    items: Vec<i64>,
+    limit: usize,
+    dry_run: bool,
+) -> Result<i32> {
+    let targets = if items.is_empty() {
+        let base = cfg.base_branch();
+        let merged = repo.list_merged_prs(base, cfg.loop_cfg.min_number)?;
+        let (mut fresh, seen): (Vec<i64>, Vec<i64>) = merged
+            .into_iter()
+            .partition(|n| repo.read_merged_review_record(*n).is_none());
+        if !seen.is_empty() {
+            log!(
+                "{} merged PR(s) already reviewed after merging, skipped. Name one to review it \
+                 again.",
+                seen.len()
+            );
+        }
+        if fresh.is_empty() {
+            log!("no merged PRs into {base} left to review");
+            return Ok(0);
+        }
+        if fresh.len() > limit {
+            log!(
+                "{} merged PRs not reviewed after merging yet, taking the {limit} most recently \
+                 merged. Raise --limit or name them explicitly.",
+                fresh.len()
+            );
+            fresh.truncate(limit);
+        }
+        log!(
+            "no PRs given, reviewing the {} most recently merged into {base}",
+            fresh.len()
+        );
+        fresh
+    } else {
+        let sorted = classify(repo, &items)?;
+        for number in sorted.issues {
+            logwarn!("#{number} is an issue; name the pull request that merged for it");
+        }
+        sorted.prs
+    };
+    let opts = review_merged::MergedOpts { dry_run };
+    let results: Vec<IssueRun> = targets
+        .into_iter()
+        .map(|number| review_merged::review_merged_pr(agents, cfg, repo, number, opts))
+        .collect();
+    if results.is_empty() {
+        return Ok(0);
+    }
+    Ok(report(&results, cfg, repo))
 }
 
 /// Run a brainstorm, or file the ideas from a saved one.

@@ -1907,7 +1907,73 @@ impl PrView {
     pub fn is_open(&self) -> bool {
         self.state.eq_ignore_ascii_case("open")
     }
+
+    pub fn is_merged(&self) -> bool {
+        self.state.eq_ignore_ascii_case("merged")
+    }
 }
+
+/// What a review after the merge reads from `gh pr view`: every `PrView` field
+/// and how the pull request merged, so one call answers both.
+pub const MERGED_PR_FIELDS: &str = "number,url,title,body,headRefName,baseRefName,state,\
+closingIssuesReferences,isCrossRepository,headRepositoryOwner,headRepository,baseRefOid,\
+headRefOid,mergeCommit,mergedAt";
+
+/// How a pull request merged, as `gh pr view` says it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeFacts {
+    /// The base commit GitHub compared the pull request against, which stops
+    /// moving once it merges. With the head it gives the diff GitHub showed,
+    /// whether the pull request was merged, squashed, or rebased.
+    #[serde(default)]
+    pub base_ref_oid: String,
+    #[serde(default)]
+    pub head_ref_oid: String,
+    #[serde(default)]
+    pub merge_commit: Option<CommitOid>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommitOid {
+    #[serde(default)]
+    pub oid: String,
+}
+
+impl MergeFacts {
+    pub fn merge_oid(&self) -> Option<&str> {
+        self.merge_commit
+            .as_ref()
+            .map(|c| c.oid.trim())
+            .filter(|oid| !oid.is_empty())
+    }
+}
+
+/// What a review after the merge leaves, so a sweep of merged pull requests
+/// does not read the same one twice. Written only once every finding that was
+/// to be recorded was, so a finding that failed to file is read again rather
+/// than lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedReviewRecord {
+    pub version: u32,
+    /// The commit the pull request merged as.
+    pub merge_commit: String,
+    /// The branch it was read against.
+    pub base: String,
+    /// Where that branch was when the reviewers read it.
+    pub read_at: String,
+    /// When the review began, as `2026-10-20T18:04:05Z`.
+    pub reviewed_at: String,
+    #[serde(default)]
+    pub findings: Vec<RecordedFinding>,
+    /// Where what was recorded went: an issue URL, or a note line.
+    #[serde(default)]
+    pub recorded: Vec<String>,
+}
+
+pub const MERGED_REVIEW_RECORD_VERSION: u32 = 1;
 
 /// Where a pull request's head stands right now, asked two ways.
 ///

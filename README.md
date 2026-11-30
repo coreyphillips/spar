@@ -81,6 +81,8 @@ spar triage 42              # judges the issue, writes plan.json, touches nothin
                             # Prints the tracker decomposition too, with
                             # decompose_trackers on
 spar review 108 --dry-run   # full two agent review, printed, nothing posted
+spar review 240 --merged --dry-run # what it would record about a merged PR,
+                            # recorded nowhere
 spar checkin 108 --dry-run  # every reply and every change, posted nowhere
 spar answer 229 --dry-run   # what it would answer for you, posted nowhere
 spar followup --screen-only # judges the queue, writes nothing, files nothing
@@ -206,6 +208,8 @@ spar review 108 --dry-run   # print the review instead of posting it
 spar review                 # review every open PR
 spar review 108 --verdict   # approve or request changes instead of commenting
 spar review 108 --recheck   # rule on the last review's points, review what landed since
+spar review 240 --merged    # review a merged PR, record what is still wrong as follow-ups
+spar review --merged        # the most recently merged PRs not reviewed that way yet
 
 spar listen                 # watch the repo: second looks at reviewed PRs that move,
                             # reviews of what is assigned to you or awaiting your review,
@@ -660,6 +664,58 @@ checkpoint to the current head.
 
 A PR with no spar state starts fresh, with the agent that did not implement
 taking the first review.
+
+## Reviewing what already merged
+
+A review before the merge has a pull request to post on and an author to answer
+it. After the merge there is neither: a comment on a merged pull request is read
+by nobody, and nothing waits on it. So `--merged` reviews one in the same two
+reviewer way and records what is still wrong as follow-ups instead:
+
+```bash
+spar review 240 --merged            # review what #240 landed, record what is still wrong
+spar review 240 --merged --dry-run  # print what it would record, record nothing
+spar review --merged                # the most recently merged not reviewed this way yet
+spar review --merged --limit 5      # five of them
+```
+
+The reviewers read the base branch as it is now, not the merge commit, with the
+diff GitHub showed for the pull request in front of them, whether it was merged,
+squashed, or rebased. Only what is still wrong counts. A defect the pull request
+brought in that a later commit fixed is not reported, since filing it would put
+a closed question on somebody's queue, and each finding gives its location as
+the base has it now.
+
+The passes are the three above: two independent reviews, each ruling on what
+only the other raised, then a rebuttal. What stands is recorded the way
+`followups` says, gravest first and up to `max_followups`. With the default
+`"local"` it goes to `.spar/followups.md` for `spar followup` to screen and
+file. With `"issues"` it is filed through the same duplicate search as every
+other follow-up. With `"none"` it is printed and dropped. Each one says which
+pull request it was found in and which commit was read. Nits are left out
+unless `file_nits` is on, and a point the two reviewers dispute is printed for
+you to settle rather than recorded. Nothing is posted on the pull request.
+
+A review that recorded everything it meant to leaves
+`.spar/state/merged-review-N.json`. That is what lets `spar review --merged`
+with no numbers pass over what it already read and walk back a run at a time,
+newest merged first, up to `--limit`. Naming a number reviews it again
+regardless. A finding that could not be recorded means no record is written, so
+the next sweep reads that pull request again rather than losing the finding.
+`spar clean` leaves these records alone, since every pull request they are about
+is finished.
+
+A dry run records nothing and writes no record. It keeps what it would have
+recorded in `.spar/reviews/merged-N.md`, in the queue's shape, so filing it
+does not mean paying for the review again:
+
+```bash
+spar followup --file .spar/reviews/merged-240.md --file-only
+```
+
+`spar review 240` on a merged pull request says to add `--merged`, and
+`--merged` refuses `--verdict` and `--recheck`, which shape a review that is
+posted.
 
 ## Brainstorming with the pair
 
@@ -1920,7 +1976,8 @@ Rough shape per issue: two calls for triage, one to implement, up to two per
 review round, plus at most one closing review call when the run spends its
 budget and leaves something new to read. `spar review` is cheaper, four to six
 calls for a whole pull request, because nothing is being rewritten between
-passes.
+passes. `spar review --merged` costs the same per pull request, so a sweep with
+no numbers costs that times `--limit`.
 
 `spar followup` is one call for the whole queue, however many entries it holds,
 and then the ordinary pipeline for each one it files. `spar checkin` is two

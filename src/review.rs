@@ -639,10 +639,6 @@ pub fn run_nth_issue(
     // A failed lookup is not an answer. "No pull request exists" is what makes
     // spar implement from scratch, so it has to be something GitHub said.
     //
-    // A list too long to see the end of reads as no pull request here. The
-    // worst of that is a second pull request beside one nobody could see,
-    // where refusing would stop every new issue in a repository that busy.
-    //
     // The issue is read again for a resume because `issue` predates triage,
     // and the resumed review can merge against its checklist.
     match repo

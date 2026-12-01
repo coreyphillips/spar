@@ -1329,11 +1329,8 @@ impl BranchPr {
 #[derive(Debug, Clone)]
 pub enum OpenPr {
     Found(PrRef),
-    /// Every open pull request was listed and none is for the issue.
+    /// GitHub said no open pull request is for the issue.
     None,
-    /// None in the repo-wide list is for the issue, but that list filled its
-    /// page, so one past it may be.
-    Unseen,
     /// The lookup failed and the repository probe could not reach GitHub.
     Unavailable,
 }
@@ -1344,7 +1341,7 @@ impl OpenPr {
     pub fn into_pr(self) -> Option<PrRef> {
         match self {
             OpenPr::Found(pr) => Some(pr),
-            OpenPr::None | OpenPr::Unseen | OpenPr::Unavailable => None,
+            OpenPr::None | OpenPr::Unavailable => None,
         }
     }
 }
@@ -5874,9 +5871,8 @@ impl Repo {
     /// error too, naming it: neither resuming it nor building beside it is
     /// what a run on `base` should do.
     ///
-    /// `Unseen` rather than `None` when the repo-wide list filled its page
-    /// without a match. It is not an error, because in a repository that busy
-    /// it would refuse every issue that has no pull request yet.
+    /// When the repo-wide list fills its page without a match, the issue's own
+    /// links answer instead, because one past the page would read as none.
     pub fn try_open_pr_for_issue(&self, issue: i64, base: &str) -> Result<OpenPr> {
         let branch = self.branch_for_issue(issue);
         // Not `pr_for_branch`, which reads a failed lookup as no pull request.
@@ -5936,15 +5932,55 @@ impl Repo {
                  there is one."
             );
         }
-        if let Some(pr) = linked_pr_on_base(&listed, issue, base)? {
+        let on_base = linked_pr_on_base(&listed, issue, base);
+        // A listed pull request into another base must not hide one into
+        // `base` past the cut-off, so the issue is asked before refusing.
+        if listed.len() >= FETCH_CEILING && !matches!(on_base, Ok(Some(_))) {
+            if let found @ OpenPr::Found(_) =
+                self.closing_pr_for_issue(issue, base, &listed[0].url)?
+            {
+                return Ok(found);
+            }
+        }
+        Ok(on_base?.map_or(OpenPr::None, OpenPr::Found))
+    }
+
+    /// `try_open_pr_for_issue`'s answer, asked of the issue rather than read
+    /// out of every open pull request. gh answered the list a moment ago, so a
+    /// failure here is GitHub declining to say, not a repository it cannot
+    /// reach.
+    ///
+    /// `gh api` asks gh's default host rather than the remote's, so the query
+    /// goes to the host in `listed_url`, one of the rows the list returned.
+    fn closing_pr_for_issue(&self, issue: i64, base: &str, listed_url: &str) -> Result<OpenPr> {
+        let host = host_of(listed_url)
+            .ok_or_else(|| spar_err!("could not tell which GitHub host holds #{issue}"))?;
+        let text = self
+            .gh(&[
+                "api",
+                "graphql",
+                "--hostname",
+                host,
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                &format!("number={issue}"),
+                "-f",
+                &format!("query={CLOSING_PRS_QUERY}"),
+            ])
+            .map_err(|e| refused_pr_lookup(issue, &e))?;
+        let (rows, complete) = parse_closing_prs(&text, issue)
+            .ok_or_else(|| spar_err!("could not read the pull requests linked to #{issue}"))?;
+        if let Some(pr) = linked_pr_on_base(&rows, issue, base)? {
             return Ok(OpenPr::Found(pr));
         }
-        if listed.len() >= FETCH_CEILING {
-            logwarn!(
-                "#{issue}: the open pull request list filled its page of {FETCH_CEILING}, so a \
-                 pull request past it cannot be seen from here."
+        if !complete {
+            bail!(
+                "#{issue} has more open pull requests linked to it than one page holds, so spar \
+                 cannot tell whether one is open into `{base}`."
             );
-            return Ok(OpenPr::Unseen);
         }
         Ok(OpenPr::None)
     }
@@ -10160,6 +10196,71 @@ pub fn linked_pr_on_base(rows: &[LinkedPrRow], issue: i64, base: &str) -> Result
     }
 }
 
+/// The open pull requests GitHub links to close one issue. A hundred is far
+/// more than any issue has, and `hasNextPage` says when it is not.
+const CLOSING_PRS_QUERY: &str = "\
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      url
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {
+        pageInfo { hasNextPage }
+        nodes { number url title state baseRefName }
+      }
+    }
+  }
+}";
+
+/// The open pull requests `CLOSING_PRS_QUERY` returned, as rows that close
+/// `issue`, and whether that is all of them. None when the answer is not that
+/// shape, which is a failed lookup rather than no pull request.
+///
+/// Each row carries the issue's URL as its closing link, so `linked_pr_on_base`
+/// passes over a pull request in another repository that closes this issue:
+/// its number means a different pull request here.
+pub fn parse_closing_prs(text: &str, issue: i64) -> Option<(Vec<LinkedPrRow>, bool)> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let found = v.pointer("/data/repository/issue")?;
+    let linked = IssueRef {
+        number: issue,
+        url: found
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let refs = found.get("closedByPullRequestsReferences")?;
+    let complete = !refs.pointer("/pageInfo/hasNextPage")?.as_bool()?;
+    let text_at = |node: &Value, key: &str| {
+        node.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut rows = Vec::new();
+    for node in refs.get("nodes")?.as_array()? {
+        // `includeClosedPrs: false` still returns merged ones. A node without
+        // a state, such as null, is unread rather than closed.
+        if !node.get("state")?.as_str()?.eq_ignore_ascii_case("OPEN") {
+            continue;
+        }
+        rows.push(LinkedPrRow {
+            number: node.get("number")?.as_i64()?,
+            url: text_at(node, "url"),
+            title: text_at(node, "title"),
+            base_ref_name: text_at(node, "baseRefName"),
+            closing_issues_references: vec![linked.clone()],
+        });
+    }
+    Some((rows, complete))
+}
+
+/// `host` out of `https://host/owner/name/pull/1`.
+fn host_of(url: &str) -> Option<&str> {
+    let host = url.trim().split_once("://")?.1.split('/').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
 /// Both halves together, for the tests that hold the real payload.
 pub fn find_linked_pr(json: &str, issue: i64) -> Option<PrRef> {
     pick_linked_pr(&linked_pr_rows(json)?, issue)
@@ -13329,6 +13430,76 @@ mod linked_pr_tests {
                 .unwrap()
                 .number
         );
+    }
+
+    fn closing_prs(more: bool, nodes: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"issue":{{"url":"https://github.com/example/project/issues/42",
+                "closedByPullRequestsReferences":{{"pageInfo":{{"hasNextPage":{more}}},
+                "nodes":[{nodes}]}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn the_issues_own_links_find_its_open_pull_request() {
+        let text = closing_prs(
+            false,
+            r#"{"number":69,"url":"https://github.com/example/project/pull/69","title":"Old",
+                "state":"MERGED","baseRefName":"main"},
+               {"number":70,"url":"https://github.com/example/project/pull/70","title":"Export",
+                "state":"OPEN","baseRefName":"main"}"#,
+        );
+        let (rows, complete) = parse_closing_prs(&text, 42).unwrap();
+        assert!(complete);
+        assert_eq!(1, rows.len(), "a merged one is not open");
+        let found = linked_pr_on_base(&rows, 42, "main").unwrap().unwrap();
+        assert_eq!(70, found.number);
+        assert_eq!("Export", found.title);
+        assert!(linked_pr_on_base(&rows, 42, "feat/old").is_err());
+    }
+
+    #[test]
+    fn the_issues_own_links_in_another_repository_are_not_its_pull_requests() {
+        let text = closing_prs(
+            false,
+            r#"{"number":70,"url":"https://github.com/someone/other/pull/70","title":"Theirs",
+                "state":"OPEN","baseRefName":"main"}"#,
+        );
+        let (rows, complete) = parse_closing_prs(&text, 42).unwrap();
+        assert!(complete);
+        assert!(linked_pr_on_base(&rows, 42, "main").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_issues_own_links_say_when_they_are_cut_off() {
+        let (rows, complete) = parse_closing_prs(&closing_prs(true, ""), 42).unwrap();
+        assert!(rows.is_empty());
+        assert!(!complete);
+    }
+
+    /// Reading an unexpected answer as no links is what would start a second
+    /// implementation.
+    #[test]
+    fn an_unreadable_answer_about_the_issues_links_is_not_none() {
+        for text in [
+            "",
+            "gh: Could not resolve to an Issue with the number of 42.",
+            r#"{"data":{"repository":{"issue":null}}}"#,
+            r#"{"data":{"repository":{"issue":{"url":"u","closedByPullRequestsReferences":{"nodes":[]}}}}}"#,
+            &closing_prs(false, r#"{"url":"u","state":"OPEN","baseRefName":"main"}"#),
+            &closing_prs(false, "null"),
+        ] {
+            assert!(parse_closing_prs(text, 42).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_issues_own_links_are_asked_of_the_host_that_listed_its_pull_requests() {
+        assert_eq!(
+            Some("ghe.example.com"),
+            host_of("https://ghe.example.com/example/project/pull/7")
+        );
+        assert_eq!(None, host_of("pull/7"));
     }
 
     /// A fork PR cannot be pushed to, so the flag has to survive parsing.

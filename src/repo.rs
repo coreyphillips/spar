@@ -5745,34 +5745,41 @@ impl Repo {
         if let Some(login) = self.viewer.get() {
             return Ok(login);
         }
-        let rest = self.gh_try(&["api", "user", "--jq", ".login"]);
+        let login = self.login_on(None)?;
+        Ok(self.viewer.get_or_init(|| login))
+    }
+
+    /// The login `gh` is authenticated as on `host`, or on gh's default host
+    /// for `None`.
+    fn login_on(&self, host: Option<&str>) -> Result<String> {
+        let host = host.map_or(vec![], |host| vec!["--hostname", host]);
+        let rest = self.gh_try(&[&["api", "user"], &host[..], &["--jq", ".login"]].concat());
         let login = if !rest.trim().is_empty() {
             rest.trim().to_string()
         } else {
             // A token that cannot read /user can still answer for itself in
             // GraphQL, which is the case on some Enterprise installs.
-            self.gh(&[
-                "api",
-                "graphql",
+            let query = [
                 "-f",
                 "query={ viewer { login } }",
                 "--jq",
                 ".data.viewer.login",
-            ])
-            .map_err(|e| {
-                spar_err!(
-                    "could not find out who `gh` is authenticated as, so spar cannot tell its \
-                     own comments from anybody else's. {}\nRun `gh auth status`.",
-                    e.last_line()
-                )
-            })?
-            .trim()
-            .to_string()
+            ];
+            self.gh(&[&["api", "graphql"], &host[..], &query].concat())
+                .map_err(|e| {
+                    spar_err!(
+                        "could not find out who `gh` is authenticated as, so spar cannot tell its \
+                         own comments from anybody else's. {}\nRun `gh auth status`.",
+                        e.last_line()
+                    )
+                })?
+                .trim()
+                .to_string()
         };
         if login.is_empty() {
             bail!("`gh` reported an empty login. Run `gh auth status`.");
         }
-        Ok(self.viewer.get_or_init(|| login))
+        Ok(login)
     }
 
     /// One issue as it stands, open or closed.
@@ -6038,18 +6045,21 @@ impl Repo {
         base: &str,
     ) -> Result<Option<PrRef>> {
         let rows = based_pr_rows(text, branch)?;
-        let viewer = if rows.iter().any(|row| row.fork_owner().is_some()) {
-            Some(self.viewer_login().map_err(|_| {
+        let viewer = match rows.iter().find(|row| row.fork_owner().is_some()) {
+            // On the pull request's host: `gh pr list` asks the remote's, but
+            // `gh api` asks gh's default host, which can be another account.
+            Some(row) => Some(self.login_on(host_of(&row.url)).map_err(|_| {
                 spar_err!(
                     "could not check whether a pull request already exists for #{issue}: one \
                      is open from `{branch}` on a fork, and spar could not find out who `gh` is \
                      authenticated as to tell whether the fork is yours. Run `gh auth status`."
                 )
-            })?)
-        } else {
-            None
+            })?),
+            None => None,
         };
-        issue_branch_pr(&rows, issue, branch, base, |row| row.is_pushable_by(viewer))
+        issue_branch_pr(&rows, issue, branch, base, |row| {
+            row.is_pushable_by(viewer.as_deref())
+        })
     }
 
     /// The open pull request into `base` that GitHub links to close `issue`,

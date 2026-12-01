@@ -11625,6 +11625,10 @@ fn assert_unlinked_fork_pr_ignored(test: &CodeFixture, ok: bool, said: &str) {
         calls.contains("pr create --base main --head issue-42 "),
         "{calls}"
     );
+    assert!(
+        calls.contains("api user --hostname github.com --jq .login"),
+        "{calls}"
+    );
     assert!(!calls.contains("pr view 71"), "{calls}");
     assert!(!calls.contains("pr merge 71"), "{calls}");
     assert!(!test.origin_issue_branch().is_empty(), "{said}");

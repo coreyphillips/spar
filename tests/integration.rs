@@ -2366,6 +2366,163 @@ esac
     );
 }
 
+/// `spar review 42 <args>` where #42's open PR is #70, which closes #41 first
+/// and #42 second. Every local issue reads as "Requirements of local issue N"
+/// except `unreadable`, which fails. Returns whether spar succeeded, what the
+/// reviewers were asked (empty when none ran), and the output. The reviewers
+/// exit without answering, so the run ends at the first prompt.
+#[cfg(unix)]
+fn review_by_issue_number(
+    tag: &str,
+    args: &[&str],
+    unreadable: Option<i64>,
+) -> (bool, String, String) {
+    let fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "export.txt", "csv\n", "Add the export");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    git(
+        &fx.work,
+        &["push", "-q", "origin", "HEAD:refs/pull/70/head"],
+    );
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#;
+    let gh = r#"#!/bin/sh
+case "$1 $2" in
+  "api "*)
+    case "$*" in
+      *"/issues/4"[12]*) printf 'issue\n' ;;
+      *) printf 'pr\n' ;;
+    esac
+    ;;
+  "pr view")
+    case "$*" in
+      *"--json headRefOid") printf '%s\n' '{"headRefOid":"HEAD_OID"}' ;;
+      *) printf '%s\n' '{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":LINKS,"isCrossRepository":false}' ;;
+    esac
+    ;;
+  "pr list")
+    case "$*" in
+      *closingIssuesReferences*) printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","baseRefName":"main","closingIssuesReferences":LINKS}]' ;;
+      *) printf '[]\n' ;;
+    esac
+    ;;
+  "issue view")
+    if [ "$3" = "UNREADABLE" ]; then echo "issue view failed" >&2; exit 1; fi
+    printf '{"number":%s,"title":"Issue %s","body":"Requirements of local issue %s","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/%s"}\n' "$3" "$3" "$3" "$3"
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+    let unreadable = unreadable.map_or(String::new(), |n| n.to_string());
+    executable(
+        &bin.join("gh"),
+        &gh.replace("LINKS", links)
+            .replace("HEAD_OID", &head)
+            .replace("UNREADABLE", &unreadable),
+    );
+    let prompts = fx.dir.join("prompts.log");
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {:?}\nexit 1\n",
+            prompts.display().to_string()
+        ),
+    );
+    let config = fx.dir.join("spar.toml");
+    let command = serde_json::to_string(agent.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{command}, \"{{prompt}}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let mut argv = vec!["review", "42"];
+    argv.extend_from_slice(args);
+    argv.extend_from_slice(&[
+        "--config",
+        config.to_str().unwrap(),
+        "--repo",
+        fx.work.to_str().unwrap(),
+    ]);
+    let (ok, out, err) = spar_with_path(&argv, &fx.dir, &bin);
+    let prompts = std::fs::read_to_string(&prompts).unwrap_or_default();
+    (ok, prompts, format!("{out}\n{err}"))
+}
+
+/// PR #70 closes #41 too, and GitHub lists it first. A review asked for by
+/// #42 has to judge the change against #42.
+#[cfg(unix)]
+#[test]
+fn reviewing_the_pr_found_for_an_issue_reads_that_issue() {
+    let (ok, prompts, out) = review_by_issue_number("review-requested-issue", &["--dry-run"], None);
+
+    assert!(!ok, "the reviewers exit deliberately:\n{out}");
+    assert!(
+        prompts.contains("Review pull request #70 against"),
+        "no review was asked for:\n{prompts}\n{out}"
+    );
+    assert!(
+        prompts.contains("Issue #42 as filed, at https://github.com/example/project/issues/42"),
+        "{prompts}"
+    );
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+}
+
+/// With no review on record, `--recheck` falls back to a fresh review, and
+/// that one is asked for by #42 as much as the plain one is.
+#[cfg(unix)]
+#[test]
+fn rechecking_the_pr_found_for_an_issue_reads_that_issue() {
+    let (ok, prompts, out) =
+        review_by_issue_number("recheck-requested-issue", &["--recheck", "--dry-run"], None);
+
+    assert!(!ok, "the reviewers exit deliberately:\n{out}");
+    assert!(
+        out.contains("no review on record, so this is a fresh review"),
+        "{out}"
+    );
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+}
+
+/// Reviewing against #41's requirements instead could post a verdict for the
+/// wrong issue, so nothing is reviewed.
+#[cfg(unix)]
+#[test]
+fn reviewing_for_an_issue_that_cannot_be_read_reviews_nothing() {
+    let (ok, prompts, out) = review_by_issue_number(
+        "review-requested-issue-unreadable",
+        &["--verdict"],
+        Some(42),
+    );
+
+    assert!(!ok, "{out}");
+    assert!(prompts.is_empty(), "an agent ran:\n{prompts}\n{out}");
+    assert!(out.contains("could not read the issue"), "{out}");
+}
+
 #[cfg(unix)]
 fn assert_failed_reset_was_not_published(fx: &Fixture, before: &str, error: &str) {
     assert_eq!(before, pushed_head(fx));

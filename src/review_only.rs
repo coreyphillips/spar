@@ -1497,15 +1497,16 @@ answers stays open, and say so in the reasoning.";
 
 /// Take a second look at a reviewed pull request: rule on the earlier points,
 /// review what landed since, and submit a verdict. Falls back to a fresh review
-/// when there is no posted review on record.
+/// when there is no posted review on record. `issue` is as for [`review_pr`].
 pub fn recheck_pr(
     agents: &[Agent],
     cfg: &Config,
     repo: &Repo,
     pr_number: i64,
     mode: RecheckMode,
+    issue: Option<&Issue>,
 ) -> IssueRun {
-    match recheck_inner(agents, cfg, repo, pr_number, mode) {
+    match recheck_inner(agents, cfg, repo, pr_number, mode, issue) {
         Ok(state) => state,
         Err(e) => {
             log!("PR #{pr_number} recheck failed: {e}");
@@ -1520,6 +1521,7 @@ fn recheck_inner(
     repo: &Repo,
     pr_number: i64,
     mode: RecheckMode,
+    issue: Option<&Issue>,
 ) -> Result<IssueRun> {
     let record = match repo.read_review_record(pr_number) {
         Some(record) if record.posted => record,
@@ -1527,11 +1529,11 @@ fn recheck_inner(
             log!(
                 "PR #{pr_number}: the review on record was never posted, so this is a fresh review"
             );
-            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode));
+            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode, issue));
         }
         None => {
             log!("PR #{pr_number}: no review on record, so this is a fresh review");
-            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode));
+            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode, issue));
         }
     };
     let pr: PrView = repo.pr_view(pr_number)?;
@@ -1582,6 +1584,7 @@ fn recheck_inner(
         head: &head,
         started,
         mode,
+        issue,
     };
     let outcome = recheck_phases(agents, cfg, repo, &look, &mut state);
     outcome?;
@@ -1600,12 +1603,13 @@ fn fresh_instead(
     repo: &Repo,
     pr_number: i64,
     mode: RecheckMode,
+    issue: Option<&Issue>,
 ) -> IssueRun {
     let opts = ReviewOpts {
         dry_run: mode.dry_run,
         verdict: mode.verdict_on_fallback,
     };
-    let mut run = review_pr(agents, cfg, repo, pr_number, opts, None);
+    let mut run = review_pr(agents, cfg, repo, pr_number, opts, issue);
     run.notes
         .push("no posted review was on record, so this was a fresh review".into());
     run
@@ -1778,6 +1782,9 @@ struct Look<'a> {
     head: &'a str,
     started: u64,
     mode: RecheckMode,
+    /// The issue the operator asked for, when the pull request was found
+    /// from it.
+    issue: Option<&'a Issue>,
 }
 
 fn recheck_phases(
@@ -1794,7 +1801,7 @@ fn recheck_phases(
     let prompt = recheck_prompt(
         pr,
         &base_ref,
-        &context_for(cfg, repo, pr, None),
+        &context_for(cfg, repo, pr, look.issue),
         look.delta,
         &earlier,
         look.said,

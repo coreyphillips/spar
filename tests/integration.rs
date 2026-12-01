@@ -2580,33 +2580,30 @@ fn rechecking_for_an_issue_reviews_afresh_over_a_review_of_another() {
     );
 }
 
-/// Two issues that share a pull request get it reviewed once, so a later
-/// review in the same run cannot replace the first one's verdict.
+/// Two issues that share a pull request leave it unreviewed: a verdict
+/// against either one alone could approve what the other rejects.
 #[cfg(unix)]
 #[test]
-fn reviewing_two_issues_with_one_pr_reviews_it_once() {
+fn reviewing_two_issues_with_one_pr_reviews_neither() {
     let (ok, prompts, out) =
-        review_by_issue_number("review-two-issues-one-pr", &["41", "--dry-run"], None, None);
+        review_by_issue_number("review-two-issues-one-pr", &["41", "--verdict"], None, None);
 
-    assert!(!ok, "the reviewers exit deliberately:\n{out}");
-    assert!(out.contains("is already being reviewed"), "{out}");
-    assert!(
-        prompts.contains("Requirements of local issue 42"),
-        "{prompts}"
-    );
-    assert!(
-        !prompts.contains("Requirements of local issue 41"),
-        "a second review ran:\n{prompts}"
-    );
+    assert!(!ok, "{out}");
+    assert!(prompts.is_empty(), "an agent ran:\n{prompts}\n{out}");
+    assert!(out.contains("#41 and #42 share open PR"), "{out}");
 }
 
-/// Naming the pull request as well as the issue still reviews it against the
-/// issue, and an issue that cannot be read still stops it.
+/// Naming the pull request as well as the issue, even twice, still reviews it
+/// once against the issue, and an issue that cannot be read still stops it.
 #[cfg(unix)]
 #[test]
 fn reviewing_an_issue_and_its_pr_together_reads_the_issue() {
-    let (ok, prompts, out) =
-        review_by_issue_number("review-issue-and-pr", &["70", "--dry-run"], None, None);
+    let (ok, prompts, out) = review_by_issue_number(
+        "review-issue-and-pr",
+        &["70", "70", "--dry-run"],
+        None,
+        None,
+    );
 
     assert!(!ok, "the reviewers exit deliberately:\n{out}");
     assert!(
@@ -2620,7 +2617,7 @@ fn reviewing_an_issue_and_its_pr_together_reads_the_issue() {
 
     let (ok, prompts, out) = review_by_issue_number(
         "review-issue-and-pr-unreadable",
-        &["70", "--verdict"],
+        &["70", "70", "--verdict"],
         Some(42),
         None,
     );

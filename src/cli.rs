@@ -552,9 +552,16 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 items
             };
             let sorted = classify(&repo, &numbers)?;
-            // Each pull request, with the issue it was found from when it was.
-            let mut targets: Vec<(i64, Option<i64>)> =
-                sorted.prs.into_iter().map(|pr| (pr, None)).collect();
+            // Each pull request once, with the issue it was found from when it
+            // was. A repeat would be reviewed again without that issue.
+            let mut targets: Vec<(i64, Option<i64>)> = Vec::new();
+            for pr in sorted.prs {
+                if !targets.iter().any(|(n, _)| *n == pr) {
+                    targets.push((pr, None));
+                }
+            }
+            let mut results = Vec::new();
+            let mut shared = BTreeSet::new();
             for number in sorted.issues {
                 match repo
                     .try_open_pr_for_issue(number, cfg.base_branch())
@@ -567,13 +574,22 @@ fn dispatch(cli: Cli) -> Result<i32> {
                             log!("#{number} is an issue; reviewing its open PR {}", pr.url);
                             *asked = Some(number);
                         }
-                        // One verdict per pull request: a second review in the
-                        // same run, against another issue, would replace the
-                        // first.
-                        Some(_) => logwarn!(
-                            "#{number} is an issue whose open PR {} is already being reviewed",
-                            pr.url
-                        ),
+                        // A review is against one issue, and a second verdict
+                        // in the run would replace the first. Either alone
+                        // could approve what the other issue rejects.
+                        Some((_, Some(first))) => {
+                            let note = format!(
+                                "#{number} and #{first} share open PR {}, and one review \
+                                 cannot be against both, so it was not reviewed",
+                                pr.url
+                            );
+                            logwarn!("{note}");
+                            let mut failed = IssueRun::new(number, format!("#{number}"));
+                            failed.status = Status::Error;
+                            failed.notes.push(note);
+                            results.push(failed);
+                            shared.insert(pr.number);
+                        }
                         None => {
                             log!("#{number} is an issue; reviewing its open PR {}", pr.url);
                             targets.push((pr.number, Some(number)));
@@ -585,7 +601,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     Err(e) => logwarn!("#{number}: {e}"),
                 }
             }
-            let mut results = Vec::new();
+            targets.retain(|(n, _)| !shared.contains(n));
             for (number, asked) in targets {
                 // The pull request can close other issues too. Without the
                 // one asked for, the review would fall back to another

@@ -939,7 +939,7 @@ fn implement_and_review(
     };
     // Asked again: one can open from the branch after the startup lookups.
     let published = repo
-        .published_pr(number, branch, &base)
+        .published_pr(number, branch, &target, &base)
         .map_err(already_published)?;
     let pr = match published {
         Some(existing) => existing,

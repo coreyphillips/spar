@@ -10805,8 +10805,33 @@ case "$1 $2" in
     ;;
   "pr list")
     case "${SPAR_CODE_MODE:-}:$*" in
-      "other-base:pr list --head issue-42 --state open --json number,url,title,baseRefName")
+      "other-base:pr list --head issue-42 --state open --json "*)
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Older export","baseRefName":"feat/old"}]'
+        exit 0
+        ;;
+      "unlinked-fork-"*":pr list --head issue-42 --"* \
+      | "unlinked-fork-"*":pr list --state open --limit "* \
+      | "linked-fork-"*":pr list --head issue-42 --state open --json "* \
+      | "linked-fork-"*":pr list --state open --limit "*)
+        # #71 is other/project:issue-42, linked to #42 only in linked-fork-*.
+        into=main
+        links='[]'
+        case "${SPAR_CODE_MODE:-}" in
+          unlinked-fork-other-base) into=feat/old ;;
+          linked-fork-*) links='[{"number":42,"url":"https://github.com/example/project/issues/42"}]' ;;
+        esac
+        rows='{"number":71,"url":"https://github.com/example/project/pull/71","title":"Other work","baseRefName":"'"$into"'","isCrossRepository":true,"headRepositoryOwner":{"login":"other"},"closingIssuesReferences":'"$links"'}'
+        case "$*" in
+          *" --state all "*) rows= ;;
+          *" --base main "*)
+            if [ "$into" != main ]; then rows=; fi
+            # Listed after #71, the way a failed creation would leave it.
+            if [ -f "$SPAR_CODE_DIR/pr-created" ]; then
+              rows="$rows${rows:+,}"'{"number":43,"url":"https://github.com/example/project/pull/43","title":"Add CSV export","baseRefName":"main","isCrossRepository":false}'
+            fi
+            ;;
+        esac
+        printf '[%s]\n' "$rows"
         exit 0
         ;;
       "branch-lookup-failure:pr list --head issue-42 --state open --json "* \
@@ -10986,6 +11011,12 @@ case "$1 $2" in
     ;;
   "api repos/{owner}/{repo}/issues/42") printf '%s\n' 'issue' ;;
   "api --paginate") printf '%s\n' '[]' ;;
+  "api user")
+    case "${SPAR_CODE_MODE:-}" in
+      unlinked-fork-*|linked-fork-*) printf '%s\n' someone ;;
+      *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+    esac
+    ;;
   "api repos/{owner}/{repo}"|"api graphql")
     case "${SPAR_CODE_MODE:-}:$*" in
       "declined:api graphql "*closedByPullRequestsReferences* \
@@ -11575,6 +11606,74 @@ fn run_ignores_a_pull_request_that_closes_another_repositorys_issue() {
     let calls = test.log("gh.log");
     assert!(calls.contains("pr create"), "{calls}");
     assert!(!calls.contains("pr view 70"), "{calls}");
+}
+
+/// #71 is `other/project:issue-42`, unrelated work that only shares the
+/// issue's branch name, open into `base` and not linked to #42.
+#[cfg(unix)]
+fn assert_unlinked_fork_pr_ignored(test: &CodeFixture, ok: bool, said: &str) {
+    assert!(ok, "{said}");
+    assert!(!said.contains("#71"), "{said}");
+    assert!(!said.contains("pull/71"), "{said}");
+    assert!(
+        said.contains("#42: PR https://github.com/example/project/pull/43"),
+        "{said}"
+    );
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    let calls = test.log("gh.log");
+    assert!(
+        calls.contains("pr create --base main --head issue-42 "),
+        "{calls}"
+    );
+    assert!(!calls.contains("pr view 71"), "{calls}");
+    assert!(!calls.contains("pr merge 71"), "{calls}");
+    assert!(!test.origin_issue_branch().is_empty(), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_implements_past_an_unlinked_fork_pull_request_from_the_issue_branch_name() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "unlinked-fork-on-base");
+
+    assert_unlinked_fork_pr_ignored(&test, ok, &format!("{out}{err}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_implements_past_an_unlinked_fork_pull_request_from_the_issue_branch_name_on_another_base() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "unlinked-fork-other-base");
+
+    assert_unlinked_fork_pr_ignored(&test, ok, &format!("{out}{err}"));
+}
+
+/// The same #71, linked to #42, is still the issue's pull request, and still
+/// refused on a base other than the run's.
+#[cfg(unix)]
+#[test]
+fn run_reports_a_linked_fork_pull_request_on_another_base() {
+    let test = CodeFixture::new();
+    git(
+        &test.fx.work,
+        &["push", "-q", "origin", "main:refs/heads/feat/old"],
+    );
+
+    let (ok, out, err) = test.run_issue(&["--base", "feat/old"], "linked-fork-other-base");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains(
+            "#42 already has pull request #71 open into `main`, not `feat/old`. Retarget it, \
+             close it, or run `spar resume 71`."
+        ),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
 }
 
 /// An open pull request's `refs/pull/N/head` follows its branch, so it keeps

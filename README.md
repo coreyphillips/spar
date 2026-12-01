@@ -499,13 +499,16 @@ a diff, the loop can take custody of it.
 `spar run <issue>` does the same thing when that issue already has work open. It
 checks its own branch naming first, then falls back to GitHub's issue linkage, so
 a pull request somebody else started on a branch called anything at all is found
-and continued rather than duplicated. Running spar again on work in progress is
-always a resume, never a restart. A lookup that fails is an error for that issue
-rather than an answer, since "no pull request exists" is the answer that makes
-spar implement over the top of somebody's work. When the open pull request list
-fills its page of 500, spar asks the issue for its linked pull requests instead
-of reading the cut-off list as none. spar also says when the base is not the
-default branch, where GitHub does not record closing links at all.
+and continued rather than duplicated. The branch name counts only on a branch
+spar could push to, in this repository or on your own fork: another fork's
+`issue-42` is unrelated work unless it links the issue. Running spar again on
+work in progress is always a resume, never a restart. A lookup that fails is an
+error for that issue rather than an answer, since "no pull request exists" is
+the answer that makes spar implement over the top of somebody's work. When the
+open pull request list fills its page of 500, spar asks the issue for its linked
+pull requests instead of reading the cut-off list as none. spar also says when
+the base is not the default branch, where GitHub does not record closing links
+at all.
 
 The issue's links are read again just before spar opens its own pull request,
 because somebody can open one while the agent implements. If one is open by

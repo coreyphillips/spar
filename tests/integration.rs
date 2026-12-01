@@ -10815,12 +10815,14 @@ case "$1 $2" in
       | "linked-fork-"*":pr list --state open --limit "*)
         # #71 is other/project:issue-42, linked to #42 only in linked-fork-*.
         into=main
+        owner=other
         links='[]'
         case "${SPAR_CODE_MODE:-}" in
           unlinked-fork-other-base) into=feat/old ;;
+          unlinked-fork-own-rest-refused) into=feat/old; owner=someone ;;
           linked-fork-*) links='[{"number":42,"url":"https://github.com/example/project/issues/42"}]' ;;
         esac
-        rows='{"number":71,"url":"https://github.com/example/project/pull/71","title":"Other work","baseRefName":"'"$into"'","isCrossRepository":true,"headRepositoryOwner":{"login":"other"},"closingIssuesReferences":'"$links"'}'
+        rows='{"number":71,"url":"https://github.com/example/project/pull/71","title":"Other work","baseRefName":"'"$into"'","isCrossRepository":true,"headRepositoryOwner":{"login":"'"$owner"'"},"closingIssuesReferences":'"$links"'}'
         case "$*" in
           *" --state all "*) rows= ;;
           *" --base main "*)
@@ -11013,12 +11015,29 @@ case "$1 $2" in
   "api --paginate") printf '%s\n' '[]' ;;
   "api user")
     case "${SPAR_CODE_MODE:-}" in
+      *-login-failure)
+        printf '%s\n' 'HTTP 401: Bad credentials' >&2
+        exit 1
+        ;;
+      unlinked-fork-own-rest-refused)
+        # gh prints an HTTP error's body to stdout.
+        printf '%s\n' '{"message":"Resource not accessible by integration","status":"403"}'
+        exit 1
+        ;;
       unlinked-fork-*|linked-fork-*) printf '%s\n' someone ;;
       *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
     esac
     ;;
   "api repos/{owner}/{repo}"|"api graphql")
     case "${SPAR_CODE_MODE:-}:$*" in
+      "unlinked-fork-own-rest-refused:api graphql "*"viewer { login }"*)
+        printf '%s\n' someone
+        exit 0
+        ;;
+      *"-login-failure:api graphql "*"viewer { login }"*)
+        printf '%s\n' 'HTTP 401: Bad credentials' >&2
+        exit 1
+        ;;
       "declined:api graphql "*closedByPullRequestsReferences* \
       | "declined-crowded:api graphql "*closedByPullRequestsReferences* \
       | "past-page-unlinked:api graphql "*closedByPullRequestsReferences*)
@@ -11678,6 +11697,55 @@ fn run_reports_a_linked_fork_pull_request_on_another_base() {
     );
     assert!(!test.log("stages.log").contains("implement:"), "{said}");
     assert!(!test.log("gh.log").contains("pr create"), "{said}");
+}
+
+/// #71 is on the viewer's own fork. The REST lookup of the viewer fails with
+/// the error body on stdout, so GraphQL has to answer for #71 to count.
+#[cfg(unix)]
+#[test]
+fn run_finds_a_pull_request_from_your_own_fork_when_the_rest_login_lookup_fails() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "unlinked-fork-own-rest-refused");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains(
+            "#42 already has pull request #71 open from `issue-42` into `feat/old`, not `main`."
+        ),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
+}
+
+/// Without a login, a link to #42 still finds the fork's #71. An unlinked #71
+/// could be the viewer's, so it still stops the run.
+#[cfg(unix)]
+#[test]
+fn a_failed_login_lookup_stops_the_run_only_for_an_unlinked_fork_pull_request() {
+    let linked = CodeFixture::new();
+    git(
+        &linked.fx.work,
+        &["push", "-q", "origin", "main:refs/heads/feat/old"],
+    );
+    let (ok, out, err) = linked.run_issue(&["--base", "feat/old"], "linked-fork-login-failure");
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains("#42 already has pull request #71 open into `main`, not `feat/old`."),
+        "{said}"
+    );
+    assert!(!linked.log("stages.log").contains("implement:"), "{said}");
+
+    let unlinked = CodeFixture::new();
+    let (ok, out, err) = unlinked.run_issue(&[], "unlinked-fork-login-failure");
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(said.contains("to tell whether the fork is yours"), "{said}");
+    assert!(!unlinked.log("stages.log").contains("implement:"), "{said}");
+    assert!(!unlinked.log("gh.log").contains("pr create"), "{said}");
 }
 
 /// An open pull request's `refs/pull/N/head` follows its branch, so it keeps

@@ -5753,7 +5753,10 @@ impl Repo {
     /// for `None`.
     fn login_on(&self, host: Option<&str>) -> Result<String> {
         let host = host.map_or(vec![], |host| vec!["--hostname", host]);
-        let rest = self.gh_try(&[&["api", "user"], &host[..], &["--jq", ".login"]].concat());
+        // Not `gh_try`: on an HTTP error gh prints the response body to stdout.
+        let rest = self
+            .gh(&[&["api", "user"], &host[..], &["--jq", ".login"]].concat())
+            .unwrap_or_default();
         let login = if !rest.trim().is_empty() {
             rest.trim().to_string()
         } else {
@@ -5997,6 +6000,7 @@ impl Repo {
     pub fn try_open_pr_for_issue(&self, issue: i64, base: &str) -> Result<OpenPr> {
         let branch = self.branch_for_issue(issue);
         // Not `pr_for_branch`, which reads a failed lookup as no pull request.
+        let mut owner_unknown = None;
         let unanswered = match self.gh(&[
             "pr",
             "list",
@@ -6007,10 +6011,14 @@ impl Repo {
             "--json",
             BRANCH_PR_FIELDS,
         ]) {
-            Ok(text) => match self.pushable_issue_branch_pr(&text, issue, &branch, base)? {
-                Some(pr) => return Ok(OpenPr::Found(pr)),
-                None => None,
-            },
+            Ok(text) => {
+                let (pr, unknown) = self.pushable_issue_branch_pr(&text, issue, &branch, base)?;
+                if let Some(pr) = pr {
+                    return Ok(OpenPr::Found(pr));
+                }
+                owner_unknown = unknown;
+                None
+            }
             Err(e) => {
                 self.unanswered_pr_lookup(issue, e.clone(), refused_pr_lookup)?;
                 Some(e)
@@ -6018,7 +6026,7 @@ impl Repo {
         };
         let Some(listed) = self.open_linked_rows(issue, unanswered.as_ref(), refused_pr_lookup)?
         else {
-            return Ok(OpenPr::Unavailable);
+            return owner_unknown.map_or(Ok(OpenPr::Unavailable), Err);
         };
         let default = self.default_branch(base);
         if !base.eq_ignore_ascii_case(&default) {
@@ -6032,34 +6040,43 @@ impl Repo {
                  there is one."
             );
         }
-        self.linked_on_base(issue, base, &listed, refused_pr_lookup)
+        let linked = self.linked_on_base(issue, base, &listed, refused_pr_lookup)?;
+        match owner_unknown {
+            Some(e) if !matches!(linked, OpenPr::Found(_)) => Err(e),
+            _ => Ok(linked),
+        }
     }
 
     /// `issue_branch_pr` among the pull requests from a branch spar could
     /// push to, before it knows which of those it will.
+    ///
+    /// When the viewer cannot be found, only this repository's branch counts,
+    /// and the error comes back beside the answer. It stands only if nothing
+    /// else finds the pull request, since a fork row could be the viewer's.
     fn pushable_issue_branch_pr(
         &self,
         text: &str,
         issue: i64,
         branch: &str,
         base: &str,
-    ) -> Result<Option<PrRef>> {
+    ) -> Result<(Option<PrRef>, Option<crate::error::SparError>)> {
         let rows = based_pr_rows(text, branch)?;
-        let viewer = match rows.iter().find(|row| row.fork_owner().is_some()) {
-            // On the pull request's host: `gh pr list` asks the remote's, but
-            // `gh api` asks gh's default host, which can be another account.
-            Some(row) => Some(self.login_on(host_of(&row.url)).map_err(|_| {
-                spar_err!(
-                    "could not check whether a pull request already exists for #{issue}: one \
-                     is open from `{branch}` on a fork, and spar could not find out who `gh` is \
-                     authenticated as to tell whether the fork is yours. Run `gh auth status`."
-                )
-            })?),
-            None => None,
-        };
-        issue_branch_pr(&rows, issue, branch, base, |row| {
-            row.is_pushable_by(viewer.as_deref())
-        })
+        // On the pull request's host: `gh pr list` asks the remote's, but
+        // `gh api` asks gh's default host, which can be another account.
+        let login = rows
+            .iter()
+            .find(|row| row.fork_owner().is_some())
+            .map(|row| self.login_on(host_of(&row.url)));
+        let viewer = login.as_ref().and_then(|login| login.as_deref().ok());
+        let pr = issue_branch_pr(&rows, issue, branch, base, |row| row.is_pushable_by(viewer))?;
+        let owner_unknown = matches!(login, Some(Err(_))).then(|| {
+            spar_err!(
+                "could not check whether a pull request already exists for #{issue}: one is \
+                 open from `{branch}` on a fork, and spar could not find out who `gh` is \
+                 authenticated as to tell whether the fork is yours. Run `gh auth status`."
+            )
+        });
+        Ok((pr, owner_unknown))
     }
 
     /// The open pull request into `base` that GitHub links to close `issue`,

@@ -5936,7 +5936,7 @@ impl Repo {
             return Ok(OpenPr::Found(pr));
         }
         if listed.len() >= FETCH_CEILING {
-            return self.closing_pr_for_issue(issue, base);
+            return self.closing_pr_for_issue(issue, base, &listed[0].url);
         }
         Ok(OpenPr::None)
     }
@@ -5945,11 +5945,18 @@ impl Repo {
     /// out of every open pull request. gh answered the list a moment ago, so a
     /// failure here is GitHub declining to say, not a repository it cannot
     /// reach.
-    fn closing_pr_for_issue(&self, issue: i64, base: &str) -> Result<OpenPr> {
+    ///
+    /// `gh api` asks gh's default host rather than the remote's, so the query
+    /// goes to the host in `listed_url`, one of the rows the list returned.
+    fn closing_pr_for_issue(&self, issue: i64, base: &str, listed_url: &str) -> Result<OpenPr> {
+        let host = host_of(listed_url)
+            .ok_or_else(|| spar_err!("could not tell which GitHub host holds #{issue}"))?;
         let text = self
             .gh(&[
                 "api",
                 "graphql",
+                "--hostname",
+                host,
                 "-F",
                 "owner={owner}",
                 "-F",
@@ -10228,8 +10235,9 @@ pub fn parse_closing_prs(text: &str, issue: i64) -> Option<(Vec<LinkedPrRow>, bo
     };
     let mut rows = Vec::new();
     for node in refs.get("nodes")?.as_array()? {
-        // `includeClosedPrs: false` still returns merged ones.
-        if !text_at(node, "state").eq_ignore_ascii_case("OPEN") {
+        // `includeClosedPrs: false` still returns merged ones. A node without
+        // a state, such as null, is unread rather than closed.
+        if !node.get("state")?.as_str()?.eq_ignore_ascii_case("OPEN") {
             continue;
         }
         rows.push(LinkedPrRow {
@@ -10241,6 +10249,12 @@ pub fn parse_closing_prs(text: &str, issue: i64) -> Option<(Vec<LinkedPrRow>, bo
         });
     }
     Some((rows, complete))
+}
+
+/// `host` out of `https://host/owner/name/pull/1`.
+fn host_of(url: &str) -> Option<&str> {
+    let host = url.trim().split_once("://")?.1.split('/').next()?;
+    (!host.is_empty()).then_some(host)
 }
 
 /// Both halves together, for the tests that hold the real payload.
@@ -13469,9 +13483,19 @@ mod linked_pr_tests {
             r#"{"data":{"repository":{"issue":null}}}"#,
             r#"{"data":{"repository":{"issue":{"url":"u","closedByPullRequestsReferences":{"nodes":[]}}}}}"#,
             &closing_prs(false, r#"{"url":"u","state":"OPEN","baseRefName":"main"}"#),
+            &closing_prs(false, "null"),
         ] {
             assert!(parse_closing_prs(text, 42).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn the_issues_own_links_are_asked_of_the_host_that_listed_its_pull_requests() {
+        assert_eq!(
+            Some("ghe.example.com"),
+            host_of("https://ghe.example.com/example/project/pull/7")
+        );
+        assert_eq!(None, host_of("pull/7"));
     }
 
     /// A fork PR cannot be pushed to, so the flag has to survive parsing.

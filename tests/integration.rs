@@ -11072,6 +11072,10 @@ fn a_declined_issue_past_a_full_pull_request_list_is_closed_once_its_links_say_n
     assert!(ok, "{said}");
     let calls = test.log("gh.log");
     let asked = calls.find("closedByPullRequestsReferences").expect(&calls);
+    assert!(
+        calls.contains("api graphql --hostname github.com "),
+        "{calls}"
+    );
     let closed = calls.find("issue close 42").expect(&calls);
     assert!(asked < closed, "{calls}");
     assert!(

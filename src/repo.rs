@@ -231,9 +231,18 @@ impl PushTarget {
     /// Whether a pull request with this head is from the branch published
     /// here, so that pushing the branch moves it. `gh pr list --head` matches
     /// the branch name on every fork.
-    fn heads(&self, head: &PrHead) -> bool {
+    ///
+    /// origin's is told by `origin_owner`, the owner origin's URL names,
+    /// because gh lists the default repository's pull requests and origin
+    /// can be a fork of it. The owner and not `owner/name`, because the old
+    /// URL of a renamed repository keeps working. Without an owner, a head in
+    /// the listed repository is taken for origin's.
+    fn heads(&self, head: &PrHead, origin_owner: Option<&str>) -> bool {
         match self {
-            PushTarget::Origin => !head.is_cross_repository,
+            PushTarget::Origin => match (origin_owner, &head.head_repository_owner) {
+                (Some(owner), Some(by)) => by.login.trim().eq_ignore_ascii_case(owner),
+                _ => !head.is_cross_repository,
+            },
             PushTarget::Fork(fork) => head.is_cross_repository && head.is_in(&fork.full_name),
         }
     }
@@ -1211,6 +1220,14 @@ fn url_path_start(url: &str) -> Option<usize> {
     }
 }
 
+/// The owner in a remote's URL, as `url_full_name` reads it.
+fn url_owner(url: &str) -> Option<String> {
+    let full_name = url_full_name(url)?;
+    full_name
+        .split_once('/')
+        .map(|(owner, _)| owner.to_string())
+}
+
 /// The `owner/name` at the end of a remote's URL, read as `fork_url` reads it.
 fn url_full_name(url: &str) -> Option<String> {
     let url = url.trim();
@@ -1374,14 +1391,11 @@ struct BranchPr {
     head: PrHead,
 }
 
-/// The first open pull request from origin's branch, given origin's
-/// `owner/name` when its URL says. gh lists the default repository's pull
-/// requests, and when origin is a fork of it, origin's own are
-/// cross-repository there.
+/// The first open pull request from origin's branch, given the owner origin's
+/// URL names.
 fn open_from_origin<'a>(open: &'a [BranchPr], origin: Option<&str>) -> Option<&'a BranchPr> {
-    open.iter().find(|pr| {
-        PushTarget::Origin.heads(&pr.head) || origin.is_some_and(|name| pr.head.is_in(name))
-    })
+    open.iter()
+        .find(|pr| PushTarget::Origin.heads(&pr.head, origin))
 }
 
 impl BranchPr {
@@ -1414,18 +1428,30 @@ impl OpenPr {
 }
 
 /// The listed pull requests from `branch` on `from`, or from a branch of that
-/// name anywhere when `from` is `None`.
-fn based_pr_rows(text: &str, branch: &str, from: Option<&PushTarget>) -> Result<Vec<BasedPrRow>> {
+/// name anywhere when `from` is `None`. `origin_owner` is as
+/// `PushTarget::heads` takes it.
+fn based_pr_rows(
+    text: &str,
+    branch: &str,
+    from: Option<&PushTarget>,
+    origin_owner: Option<&str>,
+) -> Result<Vec<BasedPrRow>> {
     let mut rows = serde_json::from_str::<Vec<BasedPrRow>>(text.trim())
         .map_err(|e| spar_err!("unexpected pull request list for branch {branch}: {e}"))?;
     if let Some(target) = from {
-        rows.retain(|row| target.heads(&row.head));
+        rows.retain(|row| target.heads(&row.head, origin_owner));
     }
     Ok(rows)
 }
 
-fn pr_for_base(text: &str, branch: &str, from: &PushTarget, base: &str) -> Result<Option<PrRef>> {
-    Ok(based_pr_rows(text, branch, Some(from))?
+fn pr_for_base(
+    text: &str,
+    branch: &str,
+    from: &PushTarget,
+    origin_owner: Option<&str>,
+    base: &str,
+) -> Result<Option<PrRef>> {
+    Ok(based_pr_rows(text, branch, Some(from), origin_owner)?
         .iter()
         .find(|row| row.base_ref_name == base)
         .map(BasedPrRow::pr_ref))
@@ -1440,9 +1466,10 @@ fn issue_branch_pr(
     issue: i64,
     branch: &str,
     from: Option<&PushTarget>,
+    origin_owner: Option<&str>,
     base: &str,
 ) -> Result<Option<PrRef>> {
-    let rows = based_pr_rows(text, branch, from)?;
+    let rows = based_pr_rows(text, branch, from, origin_owner)?;
     if let Some(row) = rows.iter().find(|row| row.base_ref_name == base) {
         return Ok(Some(row.pr_ref()));
     }
@@ -2585,7 +2612,7 @@ impl Repo {
         };
         let open = serde_json::from_str::<Vec<BranchPr>>(text.trim())
             .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
-        let origin = url_full_name(&self.origin_push_url());
+        let origin = url_owner(&self.origin_push_url());
         if let Some(n) = open_from_origin(&open, origin.as_deref()).map(|pr| pr.number) {
             bail!(
                 "origin/{branch} already has {ahead} commit(s) that are not on {base}, and pull \
@@ -5881,7 +5908,8 @@ impl Repo {
         ]) else {
             return Ok(None);
         };
-        issue_branch_pr(&text, issue, branch, Some(target), base)
+        let origin = url_owner(&self.origin_push_url());
+        issue_branch_pr(&text, issue, branch, Some(target), origin.as_deref(), base)
     }
 
     /// The open pull request from `branch` on `target`, preserving a failed
@@ -5897,7 +5925,8 @@ impl Repo {
         let text = self.gh(&[
             "pr", "list", "--head", branch, "--base", base, "--state", "open", "--json", &fields,
         ])?;
-        pr_for_base(&text, branch, target, base)
+        let origin = url_owner(&self.origin_push_url());
+        pr_for_base(&text, branch, target, origin.as_deref(), base)
     }
 
     /// Every pull request opened from this branch, merged and closed ones
@@ -5975,7 +6004,7 @@ impl Repo {
             "--json",
             "number,url,title,baseRefName",
         ]) {
-            Ok(text) => match issue_branch_pr(&text, issue, &branch, None, base)? {
+            Ok(text) => match issue_branch_pr(&text, issue, &branch, None, None, base)? {
                 Some(pr) => return Ok(OpenPr::Found(pr)),
                 None => None,
             },
@@ -12152,11 +12181,11 @@ mod tests {
     fn a_pull_request_against_the_wrong_base_does_not_reconcile_creation() {
         let text = r#"[{"number":7,"url":"https://example.test/pull/7","title":"part one","baseRefName":"main"}]"#;
         assert!(
-            pr_for_base(text, "split-34-2", &PushTarget::Origin, "split-34-1")
+            pr_for_base(text, "split-34-2", &PushTarget::Origin, None, "split-34-1")
                 .unwrap()
                 .is_none()
         );
-        let found = pr_for_base(text, "split-34-2", &PushTarget::Origin, "main")
+        let found = pr_for_base(text, "split-34-2", &PushTarget::Origin, None, "main")
             .unwrap()
             .unwrap();
         assert_eq!(7, found.number);
@@ -12165,7 +12194,7 @@ mod tests {
     #[test]
     fn an_issue_branch_pr_on_another_base_is_refused_by_name() {
         let other = r#"[{"number":70,"url":"https://example.test/pull/70","title":"t","baseRefName":"feat/old"}]"#;
-        let error = issue_branch_pr(other, 43, "issue-43", None, "main").unwrap_err();
+        let error = issue_branch_pr(other, 43, "issue-43", None, None, "main").unwrap_err();
         assert_eq!(
             "#43 already has pull request #70 open from `issue-43` into `feat/old`, not `main`. \
              Retarget it, close it, or run `spar resume 70`.",
@@ -12176,15 +12205,15 @@ mod tests {
         // branch is also open.
         let both = r#"[{"number":70,"url":"u70","title":"t","baseRefName":"feat/old"},
                        {"number":71,"url":"u71","title":"t","baseRefName":"main"}]"#;
-        let found = issue_branch_pr(both, 43, "issue-43", None, "main")
+        let found = issue_branch_pr(both, 43, "issue-43", None, None, "main")
             .unwrap()
             .unwrap();
         assert_eq!(71, found.number);
 
-        assert!(issue_branch_pr("[]", 43, "issue-43", None, "main")
+        assert!(issue_branch_pr("[]", 43, "issue-43", None, None, "main")
             .unwrap()
             .is_none());
-        assert!(issue_branch_pr("gh: HTTP 502", 43, "issue-43", None, "main").is_err());
+        assert!(issue_branch_pr("gh: HTTP 502", 43, "issue-43", None, None, "main").is_err());
     }
 
     #[test]
@@ -12238,7 +12267,7 @@ mod tests {
             url: "git@github.com:someone/project.git".into(),
         });
         let numbers = |from: Option<&PushTarget>| {
-            based_pr_rows(listed, "issue-42", from)
+            based_pr_rows(listed, "issue-42", from, None)
                 .unwrap()
                 .iter()
                 .map(|row| row.number)
@@ -12250,7 +12279,7 @@ mod tests {
 
         // The fork's pull request is found ahead of a same-named one listed
         // first, and so is origin's.
-        let found = pr_for_base(listed, "issue-42", &fork, "main")
+        let found = pr_for_base(listed, "issue-42", &fork, None, "main")
             .unwrap()
             .unwrap();
         assert_eq!(72, found.number);
@@ -12259,7 +12288,7 @@ mod tests {
              "headRepositoryOwner":{"login":"other"},"headRepository":{"name":"project"}},
             {"number":43,"url":"u43","title":"t","baseRefName":"main","isCrossRepository":false}
         ]"#;
-        let found = pr_for_base(reversed, "issue-42", &PushTarget::Origin, "main")
+        let found = pr_for_base(reversed, "issue-42", &PushTarget::Origin, None, "main")
             .unwrap()
             .unwrap();
         assert_eq!(43, found.number);
@@ -12268,28 +12297,59 @@ mod tests {
         let foreign = r#"[{"number":71,"url":"u71","title":"t","baseRefName":"feat/old",
             "isCrossRepository":true,"headRepositoryOwner":{"login":"other"},
             "headRepository":{"name":"project"}}]"#;
-        assert!(
-            issue_branch_pr(foreign, 42, "issue-42", Some(&PushTarget::Origin), "main")
-                .unwrap()
-                .is_none()
-        );
+        assert!(issue_branch_pr(
+            foreign,
+            42,
+            "issue-42",
+            Some(&PushTarget::Origin),
+            None,
+            "main"
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
     fn a_pull_request_from_origin_is_found_when_origin_is_a_fork_of_the_listed_repository() {
+        // #70 is wholly within the listed repository, #71 is from another
+        // fork, and #72 is from origin, renamed since its URL was set.
         let listed = r#"[
-            {"number":71,"isCrossRepository":true,
+            {"number":70,"baseRefName":"main","isCrossRepository":false,
+             "headRepositoryOwner":{"login":"example"},"headRepository":{"name":"project"}},
+            {"number":71,"baseRefName":"main","isCrossRepository":true,
              "headRepositoryOwner":{"login":"other"},"headRepository":{"name":"project"}},
-            {"number":72,"isCrossRepository":true,
+            {"number":72,"baseRefName":"main","isCrossRepository":true,
              "headRepositoryOwner":{"login":"Someone"},"headRepository":{"name":"project"}}
         ]"#;
         let open = serde_json::from_str::<Vec<BranchPr>>(listed).unwrap();
-        let origin = url_full_name("git@github-work:someone/project.git\n");
-        assert_eq!(Some("someone/project"), origin.as_deref());
+        let origin = url_owner("git@github-work:someone/old-name.git\n");
+        assert_eq!(Some("someone"), origin.as_deref());
         let found = open_from_origin(&open, origin.as_deref()).map(|pr| pr.number);
         assert_eq!(Some(72), found);
-        assert!(open_from_origin(&open, Some("example/project")).is_none());
-        assert!(open_from_origin(&open, None).is_none());
+        let found = open_from_origin(&open, Some("example")).map(|pr| pr.number);
+        assert_eq!(Some(70), found);
+        assert!(open_from_origin(&open[1..], None).is_none());
+
+        // The lookups after publishing take origin's for the run's as well.
+        let found = pr_for_base(
+            listed,
+            "issue-42",
+            &PushTarget::Origin,
+            origin.as_deref(),
+            "main",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(72, found.number);
+        let published = issue_branch_pr(
+            listed,
+            42,
+            "issue-42",
+            Some(&PushTarget::Origin),
+            origin.as_deref(),
+            "main",
+        );
+        assert_eq!(72, published.unwrap().unwrap().number);
 
         let same_repo = serde_json::from_str::<Vec<BranchPr>>(r#"[{"number":70}]"#).unwrap();
         let found = open_from_origin(&same_repo, None).map(|pr| pr.number);

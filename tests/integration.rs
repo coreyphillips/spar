@@ -2366,6 +2366,129 @@ esac
     );
 }
 
+/// `spar resume 42 --base <base>` with auto-merge on, where PR #42's branch
+/// was built on `release/current`. Origin has that branch and this clone has
+/// never fetched it. `agent` is the body of both agents' script, with `DIR`
+/// standing for the fixture directory. Returns the fixture and what spar said.
+#[cfg(unix)]
+fn resume_onto_unfetched_release(tag: &str, base: &str, agent: &str) -> (Fixture, bool, String) {
+    let fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "release/current"]);
+    commit(&fx.work, "release.txt", "release\n", "Start the release");
+    git(&fx.work, &["push", "-q", "origin", "release/current"]);
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "feature\n", "Add the feature");
+    git(&fx.work, &["push", "-q", "origin", "feature"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+    git(&fx.work, &["branch", "-q", "-D", "release/current"]);
+    git(
+        &fx.work,
+        &["update-ref", "-d", "refs/remotes/origin/release/current"],
+    );
+    assert!(git(&fx.work, &["for-each-ref", "refs/remotes/origin/release"]).is_empty());
+
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = r#"#!/bin/sh
+printf '%s\n' "$*" >> DIR/gh.log
+case "$1 $2" in
+  "api "*) printf 'pr\n' ;;
+  "pr view")
+    printf '%s\n' '{"number":42,"url":"https://example.invalid/pr/42","title":"Test PR","headRefName":"feature","baseRefName":"release/current","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+    let dir = fx.dir.to_str().unwrap();
+    executable(&bin.join("gh"), &gh.replace("DIR", dir));
+    let script = bin.join("agent");
+    executable(&script, &agent.replace("DIR", dir));
+    let config = fx.dir.join("spar.toml");
+    let command = serde_json::to_string(script.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nkeep_worktrees = true\nauto_merge = true\n\
+             [style]\npr_comments = \"none\"\n"
+        ),
+    )
+    .unwrap();
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "resume",
+            "42",
+            "--base",
+            base,
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+    (fx, ok, format!("{out}{err}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_onto_an_unfetched_base_fetches_it_before_review() {
+    let (fx, ok, said) = resume_onto_unfetched_release(
+        "resume-unfetched-base",
+        "release/current",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> DIR/prompts.log
+if git rev-parse --verify --quiet 'origin/release/current^{commit}' >/dev/null; then
+  git diff --name-only origin/release/current...HEAD > DIR/diff
+else
+  printf 'unresolved\n' > DIR/diff
+fi
+exit 1
+"#,
+    );
+
+    assert!(!ok, "the reviewer exits deliberately:\n{said}");
+    let prompts = std::fs::read_to_string(fx.dir.join("prompts.log")).unwrap_or_default();
+    assert!(
+        prompts.contains("origin/release/current"),
+        "{prompts}\n{said}"
+    );
+    assert_eq!(
+        "feature.txt\n",
+        std::fs::read_to_string(fx.dir.join("diff")).unwrap(),
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_onto_a_base_that_does_not_resolve_reviews_and_merges_nothing() {
+    let (fx, ok, said) = resume_onto_unfetched_release(
+        "resume-unresolved-base",
+        "release/missing",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> DIR/prompts.log
+printf '%s\n' '{"verdict":"approve","next_action":"merge","summary":"Looks fine","findings":[]}'
+"#,
+    );
+
+    assert!(!ok, "{said}");
+    assert!(
+        !fx.dir.join("prompts.log").exists(),
+        "an agent ran:\n{said}"
+    );
+    assert!(
+        said.contains("could not resolve `release/missing`, the base selected for PR #42"),
+        "{said}"
+    );
+    assert!(said.contains("was not reviewed or merged"), "{said}");
+    let calls = std::fs::read_to_string(fx.dir.join("gh.log")).unwrap_or_default();
+    assert!(!calls.contains("pr merge"), "{calls}");
+}
+
 #[cfg(unix)]
 fn assert_failed_reset_was_not_published(fx: &Fixture, before: &str, error: &str) {
     assert_eq!(before, pushed_head(fx));

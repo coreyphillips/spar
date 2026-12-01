@@ -11316,7 +11316,8 @@ fn a_declined_issue_is_left_open_while_another_repositorys_pull_request_would_cl
         let calls = test.log("gh.log");
         assert!(!calls.contains("issue close"), "{mode}: {calls}");
         assert!(calls.contains("issue comment 42"), "{mode}: {calls}");
-        assert!(!ok, "{mode}: {said}");
+        // Parked, not stopped: a non-zero run has `listen` triage it again.
+        assert!(ok, "{mode}: {said}");
         assert!(
             said.contains(
                 "#42 was not closed: https://github.com/someone/other/pull/7 is open for it"

@@ -1357,7 +1357,7 @@ fn work_issues(
                 break;
             }
         };
-        let closed = act_on_plan(cfg, repo, &plan, &fetched, stopped);
+        let closed = act_on_plan(cfg, repo, &plan, &fetched, stopped, parked);
         repo.remember_contested(&plan.contested);
         for item in &plan.contested {
             parked.push(format!(
@@ -1960,6 +1960,7 @@ fn act_on_plan(
     plan: &Plan,
     issues: &[Issue],
     stopped: &mut Vec<String>,
+    parked: &mut Vec<String>,
 ) -> BTreeSet<i64> {
     let mut closed = BTreeSet::new();
     for item in &plan.skipped {
@@ -1970,7 +1971,7 @@ fn act_on_plan(
             .map_or("", |issue| issue.url.as_str());
         let close = cfg.loop_cfg.close_skipped
             && !item.tracker
-            && nothing_open_for(cfg, repo, item.issue, url, stopped);
+            && nothing_open_for(cfg, repo, item.issue, url, stopped, parked);
         let outcome = if close {
             repo.close_issue(item.issue, &body)
         } else {
@@ -2000,17 +2001,27 @@ fn act_on_plan(
 /// The issue's own links are asked too, because the open list holds only this
 /// repository's pull requests and `try_open_pr_for_issue` drops one from
 /// another, which `run` cannot resume but which would still close the issue.
+/// That one is parked rather than stopped: it is an answer, and a stopped note
+/// would have `listen` triage the issue again until it gave up.
 fn nothing_open_for(
     cfg: &Config,
     repo: &Repo,
     issue: i64,
     url: &str,
     stopped: &mut Vec<String>,
+    parked: &mut Vec<String>,
 ) -> bool {
     let why = match repo.try_open_pr_for_issue(issue, cfg.base_branch()) {
         Ok(OpenPr::None) => match repo.open_pr_closing_issue_anywhere(issue, url) {
             Ok(None) => return true,
-            Ok(Some(pr)) => format!("{} is open for it", pr.url),
+            Ok(Some(pr)) => {
+                log!("  left #{issue} open, {} is open for it", pr.url);
+                parked.push(format!(
+                    "#{issue} was not closed: {} is open for it",
+                    pr.url
+                ));
+                return false;
+            }
             Err(e) => e.to_string(),
         },
         Ok(OpenPr::Found(pr)) => {

@@ -10858,6 +10858,7 @@ case "$1 $2" in
         exit 0
         ;;
       "declined-crowded:pr list --state open --limit "* \
+      | "declined-crowded-elsewhere:pr list --state open --limit "* \
       | "past-page-"*":pr list --state open --limit 500 --json number,url,title,baseRefName,closingIssuesReferences")
         cat "$SPAR_CODE_DIR/open-prs.json"
         exit 0
@@ -10971,10 +10972,21 @@ case "$1 $2" in
   "api --paginate") printf '%s\n' '[]' ;;
   "api repos/{owner}/{repo}"|"api graphql")
     case "${SPAR_CODE_MODE:-}:$*" in
-      "declined-crowded:api graphql "*closedByPullRequestsReferences* \
+      "declined:api graphql "*closedByPullRequestsReferences* \
+      | "declined-crowded:api graphql "*closedByPullRequestsReferences* \
       | "past-page-unlinked:api graphql "*closedByPullRequestsReferences*)
         printf '%s\n' '{"data":{"repository":{"issue":{"url":"https://github.com/example/project/issues/42","closedByPullRequestsReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'
         exit 0
+        ;;
+      "declined-elsewhere:api graphql "*closedByPullRequestsReferences* \
+      | "declined-crowded-elsewhere:api graphql "*closedByPullRequestsReferences* \
+      | "past-page-elsewhere:api graphql "*closedByPullRequestsReferences*)
+        printf '%s\n' '{"data":{"repository":{"issue":{"url":"https://github.com/example/project/issues/42","closedByPullRequestsReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":7,"url":"https://github.com/someone/other/pull/7","title":"Fix export","state":"OPEN","baseRefName":"main"}]}}}}}'
+        exit 0
+        ;;
+      "declined-unlinkable:api graphql "*closedByPullRequestsReferences*)
+        printf '%s\n' 'HTTP 502: Bad Gateway' >&2
+        exit 1
         ;;
       "past-page-linked:api graphql "*closedByPullRequestsReferences*)
         printf '%s\n' '{"data":{"repository":{"issue":{"url":"https://github.com/example/project/issues/42","closedByPullRequestsReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":600,"url":"https://github.com/example/project/pull/600","title":"Export","state":"OPEN","baseRefName":"main"}]}}}}}'
@@ -11269,10 +11281,71 @@ fn a_declined_issue_is_closed_when_no_pull_request_is_open_for_it() {
     let looked = calls
         .find("pr list --state open --limit 500 --json number,url,title,baseRefName")
         .expect(&calls);
+    let asked = calls
+        .find("api graphql --hostname github.com ")
+        .expect(&calls);
+    assert!(
+        calls[asked..].contains("closedByPullRequestsReferences"),
+        "{calls}"
+    );
     let closed = calls.find("issue close 42").expect(&calls);
-    assert!(looked < closed, "{calls}");
+    assert!(looked < closed && asked < closed, "{calls}");
     assert!(
         said.contains("#42 skipped by both reviewers, commented on and closed"),
+        "{said}"
+    );
+}
+
+/// The open list holds only this repository's pull requests, so one in
+/// another repository that fixes #42 is found through the issue's own links.
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_is_left_open_while_another_repositorys_pull_request_would_close_it() {
+    for (mode, crowded) in [
+        ("declined-elsewhere", false),
+        ("declined-crowded-elsewhere", true),
+    ] {
+        let test = CodeFixture::new();
+        if crowded {
+            test.crowd_open_prs();
+        }
+
+        let (ok, out, err) = test.run_issue(&["--close-skipped"], mode);
+
+        let said = format!("{out}{err}");
+        let calls = test.log("gh.log");
+        assert!(!calls.contains("issue close"), "{mode}: {calls}");
+        assert!(calls.contains("issue comment 42"), "{mode}: {calls}");
+        // Parked, not stopped: a non-zero run has `listen` triage it again.
+        assert!(ok, "{mode}: {said}");
+        assert!(
+            said.contains(
+                "#42 was not closed: https://github.com/someone/other/pull/7 is open for it"
+            ),
+            "{mode}: {said}"
+        );
+        assert!(
+            said.contains("#42 skipped by both reviewers, commented on and left open"),
+            "{mode}: {said}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declined_issue_is_left_open_when_its_links_cannot_be_read() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&["--close-skipped"], "declined-unlinkable");
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    assert!(!test.log("gh.log").contains("issue close"), "{said}");
+    assert!(
+        said.contains(
+            "#42 was not closed: could not read the pull requests linked to #42: HTTP 502: Bad \
+             Gateway"
+        ),
         "{said}"
     );
 }
@@ -11367,6 +11440,22 @@ fn run_implements_past_a_full_pull_request_list_once_the_issues_links_say_none()
     let created = calls.find("pr create").expect(&calls);
     assert!(asked < created, "{calls}");
     assert!(test.log("stages.log").contains("implement:"), "{said}");
+}
+
+/// Another repository's #7 links to #42, and its number means nothing here.
+#[cfg(unix)]
+#[test]
+fn run_implements_past_a_full_list_when_only_another_repositorys_pull_request_links_the_issue() {
+    let test = CodeFixture::new();
+    test.crowd_open_prs();
+
+    let (ok, out, err) = test.run_issue(&[], "past-page-elsewhere");
+
+    let said = format!("{out}{err}");
+    assert!(ok, "{said}");
+    assert!(!said.contains("someone/other/pull/7"), "{said}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(test.log("gh.log").contains("pr create"), "{said}");
 }
 
 #[cfg(unix)]

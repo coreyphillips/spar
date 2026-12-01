@@ -932,15 +932,39 @@ fn implement_and_review(
         })?;
 
     let description = pr_body(number, &work, checked.as_deref(), &criteria, &repo.style);
-    // Asked again: one can open from the branch after the startup lookups.
-    let published = repo.published_pr(number, branch, &base).map_err(|e| {
+    let already_published = |e: SparError| {
         e.with_message(format!(
             "{e}\n{branch} was already published with this run's work."
         ))
-    })?;
+    };
+    // Asked again: one can open from the branch after the startup lookups.
+    let published = repo
+        .published_pr(number, branch, &base)
+        .map_err(already_published)?;
     let pr = match published {
         Some(existing) => existing,
         None => {
+            // Or from a branch of the contributor's own, which only the
+            // issue's links find. Reviewing this run's work beside it would
+            // leave them two pull requests to reconcile.
+            if let OpenPr::Found(linked) = repo
+                .try_linked_pr_for_issue(number, &base)
+                .map_err(already_published)?
+            {
+                log!(
+                    "#{number}: {} is open for it, so no second pull request was opened",
+                    linked.url
+                );
+                state.status = Status::Escalated;
+                state.notes.push(format!(
+                    "{} is open for #{number}, so this run did not open a second pull request. \
+                     Its work is on {}.",
+                    linked.url,
+                    target.describe(branch)
+                ));
+                state.pr = Some(linked.url);
+                return Ok(());
+            }
             let body = description.clone();
             repo.create_pr(
                 work_dir,

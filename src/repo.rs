@@ -221,7 +221,7 @@ impl PushTarget {
         }
     }
 
-    fn describe(&self, branch: &str) -> String {
+    pub fn describe(&self, branch: &str) -> String {
         match self {
             PushTarget::Origin => format!("origin/{branch}"),
             PushTarget::Fork(fork) => format!("{branch} on the fork {}", fork.full_name),
@@ -1379,10 +1379,21 @@ fn issue_branch_pr(text: &str, issue: i64, branch: &str, base: &str) -> Result<O
     }
 }
 
+/// How a failed pull request lookup is worded, for what it was about to allow.
+type Refusal = fn(i64, &crate::error::SparError) -> crate::error::SparError;
+
 fn refused_pr_lookup(issue: i64, e: &crate::error::SparError) -> crate::error::SparError {
     spar_err!(
         "could not check whether a pull request already exists for #{issue}: {}. Refusing to \
          implement over the top of work that may already be open.",
+        e.last_line()
+    )
+}
+
+fn refused_pr_opening(issue: i64, e: &crate::error::SparError) -> crate::error::SparError {
+    spar_err!(
+        "could not check whether a pull request for #{issue} was opened while it was \
+         implemented: {}. Refusing to open one that could be a duplicate.",
         e.last_line()
     )
 }
@@ -5928,34 +5939,13 @@ impl Repo {
                 None => None,
             },
             Err(e) => {
-                self.unanswered_pr_lookup(issue, e.clone())?;
+                self.unanswered_pr_lookup(issue, e.clone(), refused_pr_lookup)?;
                 Some(e)
             }
         };
-        let listed = match self.gh(&[
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &FETCH_CEILING.to_string(),
-            "--json",
-            "number,url,title,baseRefName,closingIssuesReferences",
-        ]) {
-            Ok(text) => {
-                // gh answered, so the repository can be reached after all, and
-                // the branch lookup's failure was not the case that only warns.
-                if let Some(e) = &unanswered {
-                    return Err(refused_pr_lookup(issue, e));
-                }
-                linked_pr_rows(&text).ok_or_else(|| {
-                    spar_err!("could not read the pull request list while looking for #{issue}")
-                })?
-            }
-            Err(e) => {
-                self.unanswered_pr_lookup(issue, e)?;
-                return Ok(OpenPr::Unavailable);
-            }
+        let Some(listed) = self.open_linked_rows(issue, unanswered.as_ref(), refused_pr_lookup)?
+        else {
+            return Ok(OpenPr::Unavailable);
         };
         let default = self.default_branch(base);
         if !base.eq_ignore_ascii_case(&default) {
@@ -5969,12 +5959,71 @@ impl Repo {
                  there is one."
             );
         }
-        let on_base = linked_pr_on_base(&listed, issue, base);
+        self.linked_on_base(issue, base, &listed, refused_pr_lookup)
+    }
+
+    /// The open pull request into `base` that GitHub links to close `issue`,
+    /// from whatever branch. `try_open_pr_for_issue` without the issue branch,
+    /// for the last look before opening a pull request from it, which
+    /// `published_pr` has already asked about.
+    pub fn try_linked_pr_for_issue(&self, issue: i64, base: &str) -> Result<OpenPr> {
+        match self.open_linked_rows(issue, None, refused_pr_opening)? {
+            Some(listed) => self.linked_on_base(issue, base, &listed, refused_pr_opening),
+            None => Ok(OpenPr::Unavailable),
+        }
+    }
+
+    /// Every open pull request with the issues it closes, or `None` when gh
+    /// cannot reach the repository.
+    ///
+    /// `unanswered` is the issue branch lookup's failure. gh answering this
+    /// list shows the repository can be reached after all, so that failure
+    /// was not the case that only warns.
+    fn open_linked_rows(
+        &self,
+        issue: i64,
+        unanswered: Option<&crate::error::SparError>,
+        refused: Refusal,
+    ) -> Result<Option<Vec<LinkedPrRow>>> {
+        match self.gh(&[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            &FETCH_CEILING.to_string(),
+            "--json",
+            "number,url,title,baseRefName,closingIssuesReferences",
+        ]) {
+            Ok(text) => {
+                if let Some(e) = unanswered {
+                    return Err(refused(issue, e));
+                }
+                linked_pr_rows(&text).map(Some).ok_or_else(|| {
+                    spar_err!("could not read the pull request list while looking for #{issue}")
+                })
+            }
+            Err(e) => {
+                self.unanswered_pr_lookup(issue, e, refused)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The listed pull request into `base` that would close `issue`.
+    fn linked_on_base(
+        &self,
+        issue: i64,
+        base: &str,
+        listed: &[LinkedPrRow],
+        refused: Refusal,
+    ) -> Result<OpenPr> {
+        let on_base = linked_pr_on_base(listed, issue, base);
         // A listed pull request into another base must not hide one into
         // `base` past the cut-off, so the issue is asked before refusing.
         if listed.len() >= FETCH_CEILING && !matches!(on_base, Ok(Some(_))) {
             if let found @ OpenPr::Found(_) =
-                self.closing_pr_for_issue(issue, base, &listed[0].url)?
+                self.closing_pr_for_issue(issue, base, &listed[0].url, refused)?
             {
                 return Ok(found);
             }
@@ -5988,9 +6037,14 @@ impl Repo {
     /// reach.
     ///
     /// `listed_url` is one of the rows the list returned, for its host.
-    fn closing_pr_for_issue(&self, issue: i64, base: &str, listed_url: &str) -> Result<OpenPr> {
-        let (rows, complete) =
-            self.closing_prs(issue, listed_url, |e| refused_pr_lookup(issue, e))?;
+    fn closing_pr_for_issue(
+        &self,
+        issue: i64,
+        base: &str,
+        listed_url: &str,
+        refused: Refusal,
+    ) -> Result<OpenPr> {
+        let (rows, complete) = self.closing_prs(issue, listed_url, |e| refused(issue, e))?;
         if let Some(pr) = linked_pr_on_base(&rows, issue, base)? {
             return Ok(OpenPr::Found(pr));
         }
@@ -6073,9 +6127,14 @@ impl Repo {
     /// implement from scratch and open a second pull request over somebody's
     /// work. A probe that reports the repository is unreachable downgrades the
     /// failure to a warning so runs against plain git remotes can proceed.
-    fn unanswered_pr_lookup(&self, issue: i64, e: crate::error::SparError) -> Result<()> {
+    fn unanswered_pr_lookup(
+        &self,
+        issue: i64,
+        e: crate::error::SparError,
+        refused: Refusal,
+    ) -> Result<()> {
         if self.gh_can_reach() {
-            return Err(refused_pr_lookup(issue, &e));
+            return Err(refused(issue, &e));
         }
         logwarn!(
             "#{issue}: this repository could not be read through gh ({}), so spar cannot tell \

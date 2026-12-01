@@ -10620,8 +10620,12 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"state":"CLOSED"},{"number":71,"state":"OPEN"}]'
         exit 0
         ;;
-      "closed-and-open:pr list --head issue-42 --state open --json number")
+      "closed-and-open:pr list --head issue-42 --state open --json number,isCrossRepository,"*)
         printf '%s\n' '[{"number":71}]'
+        exit 0
+        ;;
+      "forks-fill-page:pr list --head issue-42 --state open --json number,isCrossRepository,"*)
+        cat "$SPAR_CODE_DIR/head-prs.json"
         exit 0
         ;;
       "fork-opened-during-implementation:pr list --head issue-42 --state all --json "* \
@@ -10654,7 +10658,7 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Older export","state":"CLOSED"}]'
         exit 0
         ;;
-      "publish-lookup-failure:pr list --head issue-42 --state open --json number")
+      "publish-lookup-failure:pr list --head issue-42 --state open --json number,isCrossRepository,"*)
         if [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
           printf '%s\n' 'HTTP 502: Bad Gateway' >&2
           exit 1
@@ -10670,6 +10674,25 @@ case "$1 $2" in
         else
           printf '%s\n' '[{"number":70,"state":"CLOSED"}]'
         fi
+        exit 0
+        ;;
+      "foreign-opened-during-implementation:pr list --head issue-42 "* \
+      | "fork-foreign-opened-during-implementation:pr list --head issue-42 "*)
+        # #71 is another contributor's, from other/project's own issue-42, and
+        # is listed ahead of the run's #43.
+        rows=
+        if [ -f "$SPAR_CODE_DIR/pr-71-opened" ]; then
+          rows='{"number":71,"url":"https://github.com/example/project/pull/71","title":"Their export","baseRefName":"main","state":"OPEN","isCrossRepository":true,"headRepositoryOwner":{"login":"other"},"headRepository":{"name":"project"}}'
+        fi
+        ours='{"number":43,"url":"https://github.com/example/project/pull/43","title":"Add CSV export","baseRefName":"main","state":"OPEN","isCrossRepository":false}'
+        case "${SPAR_CODE_MODE:-}" in
+          fork-*) ours='{"number":43,"url":"https://github.com/example/project/pull/43","title":"Add CSV export","baseRefName":"main","state":"OPEN","isCrossRepository":true,"headRepositoryOwner":{"login":"someone"},"headRepository":{"name":"project"}}' ;;
+        esac
+        case "$*" in
+          *"--state all"*) rows="{\"number\":70,\"state\":\"CLOSED\"}${rows:+,$rows}" ;;
+        esac
+        if [ -f "$SPAR_CODE_DIR/pr-created" ]; then rows="${rows:+$rows,}$ours"; fi
+        printf '[%s]\n' "$rows"
         exit 0
         ;;
       "opened-during-implementation:pr list --head issue-42 --state open --json "* \
@@ -10698,7 +10721,13 @@ case "$1 $2" in
     ;;
   "pr view")
     case "$*" in
-      *headRefOid*) printf '{"headRefOid":"%s"}\n' "$(git rev-parse origin/issue-42)" ;;
+      *headRefOid*)
+        case "${SPAR_CODE_MODE:-}" in
+          fork-*) head=$(git --git-dir="$SPAR_CODE_DIR/fork.git" rev-parse issue-42) ;;
+          *) head=$(git rev-parse origin/issue-42) ;;
+        esac
+        printf '{"headRefOid":"%s"}\n' "$head"
+        ;;
       *"--json baseRefName")
         if [ "${SPAR_CODE_MODE:-}" = base-unreadable ]; then
           printf '%s\n' 'HTTP 502: Bad Gateway' >&2
@@ -10834,7 +10863,8 @@ case "$*" in
     case "${SPAR_CODE_MODE:-}" in
       opened-during-implementation|publish-lookup-failure|crowded-out \
       | fork-opened-during-implementation | fork-opened-in-fork | fork-opened-in-sibling \
-      | fork-unresolved-ref)
+      | fork-unresolved-ref | foreign-opened-during-implementation \
+      | fork-foreign-opened-during-implementation)
         touch "$SPAR_CODE_DIR/pr-71-opened" ;;
     esac
     printf 'CSV export\n' > export.txt
@@ -11359,6 +11389,63 @@ fn a_pull_request_opened_during_implementation_on_a_tip_already_on_base_is_not_p
     assert_eq!(before, test.origin_issue_branch(), "{said}");
 }
 
+/// Closed #70 holds the tip, and another contributor opens #71 into `main`
+/// from `other/project`'s own `issue-42` while the agent implements.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_from_a_same_named_branch_on_another_fork_does_not_stop_publishing() {
+    let test = CodeFixture::new();
+    let before = test.publish_issue_branch();
+
+    let (ok, out, err) = test.run_issue(&[], "foreign-opened-during-implementation");
+
+    let said = format!("{out}{err}");
+    assert!(ok, "{said}");
+    assert!(!said.contains("is open from it"), "{said}");
+    assert!(
+        said.contains("PR https://github.com/example/project/pull/43"),
+        "{said}"
+    );
+    assert!(
+        test.log("gh.log")
+            .contains("pr create --base main --head issue-42 "),
+        "{said}"
+    );
+    assert_ne!(before, test.origin_issue_branch(), "{said}");
+}
+
+/// A full page of open pull requests from `issue-42` on other forks, so one
+/// from origin's `issue-42` could be past its end.
+#[cfg(unix)]
+#[test]
+fn a_full_page_of_same_named_branches_on_other_forks_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = test.publish_issue_branch();
+    let rows: Vec<String> = (100..600)
+        .map(|n| {
+            format!(
+                r#"{{"number":{n},"isCrossRepository":true,"headRepositoryOwner":{{"login":"other{n}"}},"headRepository":{{"name":"project"}}}}"#
+            )
+        })
+        .collect();
+    std::fs::write(
+        test.fx.dir.join("head-prs.json"),
+        format!("[{}]", rows.join(",")),
+    )
+    .unwrap();
+
+    let (ok, out, err) = test.run_issue(&[], "forks-fill-page");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains("could not check whether a pull request is open from origin/issue-42"),
+        "{said}"
+    );
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
+    assert_eq!(before, test.origin_issue_branch(), "{said}");
+}
+
 /// #71 reopens during implementation, older than every closed pull request
 /// `--state all` returns, so that list shows only closed #70 holding the tip.
 #[cfg(unix)]
@@ -11686,6 +11773,38 @@ fn a_pull_request_opened_into_another_fork_is_not_published_over() {
     assert!(test.log("stages.log").contains("implement:"), "{said}");
     assert!(!said.contains("spar resume 71"), "{said}");
     assert_fork_pr_kept(&test, &fork, "other/project#71", &before, &said);
+}
+
+/// As above, but #71 is from `other/project`'s own `issue-42`, which the push
+/// to `someone/project` does not move.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_from_a_same_named_branch_on_another_fork_does_not_stop_a_fork_publish() {
+    let test = CodeFixture::new();
+    let before = git(&test.fx.work, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    let fork = test.deny_origin_with_fork(&before);
+
+    let (ok, out, err) = test.run_issue(&[], "fork-foreign-opened-during-implementation");
+
+    let said = format!("{out}{err}");
+    assert!(ok, "{said}");
+    assert!(!said.contains("is open from it"), "{said}");
+    assert!(
+        said.contains("PR https://github.com/example/project/pull/43"),
+        "{said}"
+    );
+    assert!(
+        test.log("gh.log")
+            .contains("pr create --base main --head someone:issue-42 "),
+        "{said}"
+    );
+    assert_eq!(
+        "CSV export\n",
+        git(&fork, &["show", "issue-42:export.txt"]),
+        "{said}"
+    );
 }
 
 /// The fork's `issue-42` has a commit closed #70 holds, and #71 opens from it

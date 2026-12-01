@@ -283,7 +283,18 @@ fn run_phases(
     // The ref spar compares against, not the bare branch name: in a linked
     // worktree the local branch is whatever the primary checkout last had.
     let base_ref = repo.base_ref(work_dir, base);
-    let context = context_for(cfg, repo, pr, reviewed.issue);
+    // The record names the issue actually used, so a later second look can
+    // tell whether it is against the same one.
+    let linked = reviewed
+        .issue
+        .is_none()
+        .then(|| linked_issue(repo, pr))
+        .flatten();
+    let reviewed = Reviewed {
+        issue: reviewed.issue.or(linked.as_ref()),
+        ..reviewed
+    };
+    let context = context_with(cfg, pr, reviewed.issue);
     let prompt = fill(
         REVIEW_ONLY_PROMPT,
         &[
@@ -1545,14 +1556,9 @@ fn recheck_inner(
     if !pr.is_open() {
         bail!("PR #{pr_number} is {}", pr.state.to_lowercase());
     }
-    // A second look only reads what changed since, so a review of another
-    // issue's requirements would leave this one's never checked.
-    let closing = pr.local_closing_issue();
-    let recorded_for = record.issue.or(closing);
-    if recorded_for != issue.map(|i| i.number).or(closing) {
-        let what = recorded_for.map_or("no issue".to_string(), |n| format!("issue #{n}"));
-        log!("PR #{pr_number}: the review on record was for {what}, so this is a fresh review");
-        let note = format!("the review on record was for {what}, so this was a fresh review");
+    if let Some(why) = afresh_because(record.issue, issue.map(|i| i.number)) {
+        log!("PR #{pr_number}: {why}, so this is a fresh review");
+        let note = format!("{why}, so this was a fresh review");
         return Ok(fresh_instead(
             agents, cfg, repo, pr_number, mode, issue, &note,
         ));
@@ -1578,6 +1584,17 @@ fn recheck_inner(
         what_is_new(moved, said.len()),
         record.short_head()
     );
+    // Asked by pull request number, the look stays with the issue the review
+    // on record was against, whichever closing issue is listed first now.
+    // Another issue's requirements would rule on points made against this one.
+    let recorded_issue;
+    let issue = match (issue, record.issue) {
+        (None, Some(number)) => {
+            recorded_issue = repo.read_issue(number)?;
+            Some(&recorded_issue)
+        }
+        (issue, _) => issue,
+    };
 
     let started = clock::now_secs();
     let base = base_of(cfg, &pr);
@@ -1615,6 +1632,18 @@ fn recheck_inner(
 }
 
 const NO_RECORD: &str = "no posted review was on record, so this was a fresh review";
+
+/// Why a second look asked for by an issue cannot follow the review on
+/// record, when it cannot. A second look reads only what changed since, so a
+/// review against any other issue, or one that does not say, leaves the rest
+/// of the change never checked against the issue asked for.
+fn afresh_because(recorded: Option<i64>, asked: Option<i64>) -> Option<String> {
+    match (recorded, asked?) {
+        (Some(recorded), asked) if recorded == asked => None,
+        (Some(recorded), _) => Some(format!("the review on record was for issue #{recorded}")),
+        (None, _) => Some("the review on record names no issue".to_string()),
+    }
+}
 
 fn fresh_instead(
     agents: &[Agent],
@@ -1801,8 +1830,8 @@ struct Look<'a> {
     head: &'a str,
     started: u64,
     mode: RecheckMode,
-    /// The issue the operator asked for, when the pull request was found
-    /// from it.
+    /// The issue asked for, else the one the review on record was against.
+    /// None leaves it to the pull request's first closing issue.
     issue: Option<&'a Issue>,
 }
 
@@ -3340,6 +3369,23 @@ mod tests {
 #[cfg(test)]
 mod recheck_tests {
     use super::*;
+
+    #[test]
+    fn a_second_look_by_issue_needs_a_review_on_record_for_that_issue() {
+        assert_eq!(afresh_because(Some(42), Some(42)), None);
+        assert_eq!(
+            afresh_because(Some(41), Some(42)).as_deref(),
+            Some("the review on record was for issue #41")
+        );
+        // A record that does not say could have been against any issue.
+        assert_eq!(
+            afresh_because(None, Some(42)).as_deref(),
+            Some("the review on record names no issue")
+        );
+        // By pull request number, the look follows whatever is on record.
+        assert_eq!(afresh_because(Some(41), None), None);
+        assert_eq!(afresh_because(None, None), None);
+    }
 
     fn recorded(
         severity: Severity,

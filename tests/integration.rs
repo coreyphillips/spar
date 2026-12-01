@@ -2366,15 +2366,28 @@ esac
     );
 }
 
-/// `spar review 42 <args>` where #42's open PR is #70, which closes #41 first
+/// `spar review 42 <args>`, as [`review_pr_70`].
+#[cfg(unix)]
+fn review_by_issue_number(
+    tag: &str,
+    args: &[&str],
+    unreadable: Option<i64>,
+    recorded_for: Option<i64>,
+) -> (bool, String, String) {
+    let mut argv = vec!["42"];
+    argv.extend_from_slice(args);
+    review_pr_70(tag, &argv, unreadable, recorded_for)
+}
+
+/// `spar review <args>` where #42's open PR is #70, which closes #41 first
 /// and #42 second. Every local issue reads as "Requirements of local issue N"
-/// except `unreadable`, which fails. With `recorded_for`, a posted review of
-/// the current head, made for that issue, is on record. Returns whether spar
+/// except `unreadable`, which fails. With `recorded_for`, a posted review made
+/// for that issue is on record, one docs commit behind. Returns whether spar
 /// succeeded, what the reviewers were asked (empty when none ran), and the
 /// output. The reviewers exit without answering, so the run ends at the first
 /// prompt.
 #[cfg(unix)]
-fn review_by_issue_number(
+fn review_pr_70(
     tag: &str,
     args: &[&str],
     unreadable: Option<i64>,
@@ -2383,6 +2396,8 @@ fn review_by_issue_number(
     let fx = repo(tag);
     git(&fx.work, &["checkout", "-q", "-b", "feature"]);
     commit(&fx.work, "export.txt", "csv\n", "Add the export");
+    let reviewed = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    commit(&fx.work, "README.md", "docs\n", "Document the export");
     git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
     git(
         &fx.work,
@@ -2391,7 +2406,7 @@ fn review_by_issue_number(
     let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
     git(&fx.work, &["checkout", "-q", "main"]);
     if let Some(issue) = recorded_for {
-        let mut record = blocking_record(&head);
+        let mut record = blocking_record(&reviewed);
         record["issue"] = issue.into();
         write_record(&fx, 70, &record);
     }
@@ -2404,6 +2419,7 @@ case "$1 $2" in
   "api "*)
     case "$*" in
       *"/issues/4"[12]*) printf 'issue\n' ;;
+      *"/comments"*|*"/reviews"*) printf '[]\n' ;;
       *) printf 'pr\n' ;;
     esac
     ;;
@@ -2453,7 +2469,7 @@ esac
     )
     .unwrap();
 
-    let mut argv = vec!["review", "42"];
+    let mut argv = vec!["review"];
     argv.extend_from_slice(args);
     argv.extend_from_slice(&[
         "--config",
@@ -2581,6 +2597,60 @@ fn reviewing_two_issues_with_one_pr_reviews_it_once() {
     assert!(
         !prompts.contains("Requirements of local issue 41"),
         "a second review ran:\n{prompts}"
+    );
+}
+
+/// Naming the pull request as well as the issue still reviews it against the
+/// issue, and an issue that cannot be read still stops it.
+#[cfg(unix)]
+#[test]
+fn reviewing_an_issue_and_its_pr_together_reads_the_issue() {
+    let (ok, prompts, out) =
+        review_by_issue_number("review-issue-and-pr", &["70", "--dry-run"], None, None);
+
+    assert!(!ok, "the reviewers exit deliberately:\n{out}");
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}\n{out}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+
+    let (ok, prompts, out) = review_by_issue_number(
+        "review-issue-and-pr-unreadable",
+        &["70", "--verdict"],
+        Some(42),
+        None,
+    );
+
+    assert!(!ok, "{out}");
+    assert!(prompts.is_empty(), "an agent ran:\n{prompts}\n{out}");
+    assert!(out.contains("could not read the issue"), "{out}");
+}
+
+/// A second look by pull request number stays with the issue the review on
+/// record was against, so its open points are ruled on rather than replaced
+/// by a fresh review against #41.
+#[cfg(unix)]
+#[test]
+fn rechecking_by_pr_number_keeps_the_issue_on_record() {
+    let (_, prompts, out) = review_pr_70(
+        "recheck-pr-number-issue-on-record",
+        &["70", "--recheck", "--dry-run"],
+        None,
+        Some(42),
+    );
+
+    assert!(!out.contains("fresh review"), "{out}");
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}\n{out}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
     );
 }
 

@@ -1516,8 +1516,8 @@ pub struct ReviewRecord {
     /// does not count as a review to take a second look after.
     #[serde(default)]
     pub posted: bool,
-    /// The issue the operator asked for, when the review was found from it.
-    /// None means the pull request's own first closing issue.
+    /// The issue whose requirements the review was given. None when it had
+    /// none, or when the record predates this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<i64>,
 }

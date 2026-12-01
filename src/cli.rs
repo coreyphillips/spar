@@ -560,16 +560,25 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     .try_open_pr_for_issue(number, cfg.base_branch())
                     .map(OpenPr::into_pr)
                 {
-                    // One verdict per pull request: a second review in the same
-                    // run, against another issue, would replace the first.
-                    Ok(Some(pr)) if targets.iter().any(|(n, _)| *n == pr.number) => logwarn!(
-                        "#{number} is an issue whose open PR {} is already being reviewed",
-                        pr.url
-                    ),
-                    Ok(Some(pr)) => {
-                        log!("#{number} is an issue; reviewing its open PR {}", pr.url);
-                        targets.push((pr.number, Some(number)));
-                    }
+                    Ok(Some(pr)) => match targets.iter_mut().find(|(n, _)| *n == pr.number) {
+                        // Named by number as well: the issue still decides
+                        // which requirements it is reviewed against.
+                        Some((_, asked @ None)) => {
+                            log!("#{number} is an issue; reviewing its open PR {}", pr.url);
+                            *asked = Some(number);
+                        }
+                        // One verdict per pull request: a second review in the
+                        // same run, against another issue, would replace the
+                        // first.
+                        Some(_) => logwarn!(
+                            "#{number} is an issue whose open PR {} is already being reviewed",
+                            pr.url
+                        ),
+                        None => {
+                            log!("#{number} is an issue; reviewing its open PR {}", pr.url);
+                            targets.push((pr.number, Some(number)));
+                        }
+                    },
                     Ok(None) => {
                         logwarn!("#{number} is an issue with no open pull request to review")
                     }

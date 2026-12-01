@@ -1587,9 +1587,14 @@ fn recheck_inner(
     // Asked by pull request number, the look stays with the issue the review
     // on record was against, whichever closing issue is listed first now.
     // Another issue's requirements would rule on points made against this one.
+    // Once the pull request closes other issues and not that one, it is for
+    // those now, and the look reads the first, as a fresh review would. With
+    // no closing link at all, as on a base other than the default, the record
+    // is the only answer.
+    let linked: Vec<i64> = pr.local_closing_issues().collect();
     let recorded_issue;
     let issue = match (issue, record.issue) {
-        (None, Some(number)) => {
+        (None, Some(number)) if linked.is_empty() || linked.contains(&number) => {
             recorded_issue = repo.read_issue(number)?;
             Some(&recorded_issue)
         }

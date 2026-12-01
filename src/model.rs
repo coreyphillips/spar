@@ -1924,11 +1924,18 @@ impl PrView {
     /// runs the other way: a link read as local by mistake hands the reviewers
     /// an unrelated issue's requirements.
     pub fn local_closing_issue(&self) -> Option<i64> {
-        let here = repository_of(&self.url)?;
+        self.local_closing_issues().next()
+    }
+
+    /// Every issue this pull request closes in its own repository, in the
+    /// order listed, read as strictly as [`Self::local_closing_issue`].
+    pub fn local_closing_issues(&self) -> impl Iterator<Item = i64> + '_ {
+        let here = repository_of(&self.url);
         self.closing_issues_references
             .iter()
-            .find(|linked| {
-                repository_of(&linked.url).is_some_and(|it| it.eq_ignore_ascii_case(here))
+            .filter(move |linked| match (here, repository_of(&linked.url)) {
+                (Some(here), Some(it)) => it.eq_ignore_ascii_case(here),
+                _ => false,
             })
             .map(|linked| linked.number)
     }

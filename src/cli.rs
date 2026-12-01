@@ -574,6 +574,8 @@ fn dispatch(cli: Cli) -> Result<i32> {
                             log!("#{number} is an issue; reviewing its open PR {}", pr.url);
                             *asked = Some(number);
                         }
+                        // The same issue named again.
+                        Some((_, Some(first))) if *first == number => {}
                         // A review is against one issue, and a second verdict
                         // in the run would replace the first. Either alone
                         // could approve what the other issue rejects.

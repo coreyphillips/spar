@@ -2593,6 +2593,20 @@ fn reviewing_two_issues_with_one_pr_reviews_neither() {
     assert!(out.contains("#41 and #42 share open PR"), "{out}");
 }
 
+#[cfg(unix)]
+#[test]
+fn reviewing_one_issue_named_twice_reviews_its_pr() {
+    let (ok, prompts, out) =
+        review_by_issue_number("review-issue-twice", &["42", "--dry-run"], None, None);
+
+    assert!(!ok, "the reviewers exit deliberately:\n{out}");
+    assert!(!out.contains("share open PR"), "{out}");
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}\n{out}"
+    );
+}
+
 /// Naming the pull request as well as the issue, even twice, still reviews it
 /// once against the issue, and an issue that cannot be read still stops it.
 #[cfg(unix)]
@@ -2647,6 +2661,29 @@ fn rechecking_by_pr_number_keeps_the_issue_on_record() {
     );
     assert!(
         !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+}
+
+/// The review on record was for #43, which PR #70 no longer closes, so the
+/// second look reads #41, the first issue it closes now.
+#[cfg(unix)]
+#[test]
+fn rechecking_by_pr_number_drops_an_issue_no_longer_closed() {
+    let (_, prompts, out) = review_pr_70(
+        "recheck-pr-number-unlinked-issue",
+        &["70", "--recheck", "--dry-run"],
+        None,
+        Some(43),
+    );
+
+    assert!(!out.contains("fresh review"), "{out}");
+    assert!(
+        prompts.contains("Requirements of local issue 41"),
+        "{prompts}\n{out}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 43"),
         "{prompts}"
     );
 }

@@ -984,13 +984,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 prs
             };
             let sorted = classify(&repo, &numbers)?;
-            // Only a named issue can be on a named pull request, so with none
-            // there is nothing to look up.
-            let covered = if sorted.issues.is_empty() {
-                BTreeMap::new()
-            } else {
-                issues_covered_by(&repo, &sorted.prs)
-            };
+            let covered = issues_covered_by(&repo, &sorted.issues, &sorted.prs)?;
             let mut results = Vec::new();
             for number in &sorted.prs {
                 for issue in named_issues_on(*number, &sorted.issues, &covered) {
@@ -1103,7 +1097,7 @@ fn run_targets(
             sorted.prs.len(),
             self::numbers(&sorted.prs)
         );
-        let covered = issues_covered_by(repo, &sorted.prs);
+        let covered = issues_covered_by(repo, &issues, &sorted.prs)?;
         for pr in &sorted.prs {
             for issue in named_issues_on(*pr, &issues, &covered) {
                 log!(
@@ -1812,30 +1806,26 @@ fn classify(repo: &Repo, numbers: &[i64]) -> Result<Sorted> {
 /// which finds the open pull request for an issue and continues it rather than
 /// implementing over the top.
 ///
-/// A failed lookup drops nothing. Not knowing what a pull request closes is not
-/// evidence that it closes nothing, and skipping an issue on a guess is the
-/// worse mistake: continuing the same pull request twice is visible and wastes
-/// calls, while silently dropping an issue looks like spar ignored it.
-fn issues_covered_by(repo: &Repo, prs: &[i64]) -> BTreeMap<i64, Vec<i64>> {
+/// Review can fall back to another checklist if the closing issues are unknown.
+fn issues_covered_by(repo: &Repo, issues: &[i64], prs: &[i64]) -> Result<BTreeMap<i64, Vec<i64>>> {
     let mut covered = BTreeMap::new();
-    for number in prs {
-        match repo.pr_view(*number) {
-            Ok(view) => {
-                let closes = view
-                    .closing_issues_references
-                    .iter()
-                    .filter(|issue| issue.is_in_repository_of(&view.url))
-                    .map(|issue| issue.number)
-                    .collect();
-                covered.insert(*number, closes);
-            }
-            Err(e) => logwarn!(
-                "#{number}: could not read which issue(s) it closes, so none are skipped: {}",
-                e.last_line()
-            ),
-        }
+    if issues.is_empty() {
+        return Ok(covered);
     }
-    covered
+    for number in prs {
+        let view = match repo.pr_view(*number) {
+            Err(e) if e.worth_retrying() => repo.pr_view(*number),
+            result => result,
+        }?;
+        let closes = view
+            .closing_issues_references
+            .iter()
+            .filter(|issue| issue.is_in_repository_of(&view.url))
+            .map(|issue| issue.number)
+            .collect();
+        covered.insert(*number, closes);
+    }
+    Ok(covered)
 }
 
 /// The named issues that named pull request `pr` closes.
@@ -1843,10 +1833,11 @@ fn named_issues_on(pr: i64, issues: &[i64], covered: &BTreeMap<i64, Vec<i64>>) -
     let Some(closes) = covered.get(&pr) else {
         return Vec::new();
     };
+    let mut seen = BTreeSet::new();
     issues
         .iter()
         .copied()
-        .filter(|issue| closes.contains(issue))
+        .filter(|issue| closes.contains(issue) && seen.insert(*issue))
         .collect()
 }
 
@@ -3908,10 +3899,8 @@ mod run_targets_tests {
         assert_eq!(vec![783, 784, 771], kept);
     }
 
-    /// A pull request whose closing issues could not be read covers nothing,
-    /// so nothing is dropped on a guess.
     #[test]
-    fn an_unreadable_pull_request_drops_no_issue() {
+    fn without_named_pull_requests_all_issues_are_still_worked() {
         let kept = issues_not_on_named_prs(&[772, 783], &covered(&[]));
 
         assert_eq!(vec![772, 783], kept);

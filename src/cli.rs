@@ -1898,9 +1898,8 @@ fn make_plan(
 /// is what this exists to stop.
 ///
 /// Nor is an issue unless GitHub has just said no pull request is open for it.
-/// A lookup that failed, or a list too long to see the end of, is not that
-/// answer, and the issue is left open with a stopped note saying why. Returns
-/// the issues it closed.
+/// A lookup that failed is not that answer, and the issue is left open with a
+/// stopped note saying why. Returns the issues it closed.
 fn act_on_plan(cfg: &Config, repo: &Repo, plan: &Plan, stopped: &mut Vec<String>) -> BTreeSet<i64> {
     let mut closed = BTreeSet::new();
     for item in &plan.skipped {
@@ -1939,10 +1938,6 @@ fn nothing_open_for(cfg: &Config, repo: &Repo, issue: i64, stopped: &mut Vec<Str
             log!("  left #{issue} open, {} is open for it", pr.url);
             return false;
         }
-        Ok(OpenPr::Unseen) => format!(
-            "none of the {} open pull requests listed is for it, and the list was cut off there",
-            crate::repo::FETCH_CEILING
-        ),
         Ok(OpenPr::Unavailable) => "the pull request lookup failed".to_string(),
         Err(e) => e.to_string(),
     };

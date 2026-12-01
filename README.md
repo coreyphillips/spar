@@ -388,9 +388,7 @@ neither sees the other's answer. Then reconcile mechanically:
 - Both say skip, the shared reasoning is posted and the issue is closed as not
   planned. Turn that off with `close_skipped = false`. An issue is closed only
   once GitHub has said no pull request is open for it, so one that has a pull
-  request stays open. So does one whose lookup fails or whose answer is cut off
-  by an open pull request list too long to read to the end, and the report says
-  why.
+  request stays open. So does one whose lookup fails, and the report says why.
 - They disagree, that issue is parked for you and the run continues. One agent
   never overrules the other. The terminal report lists it with both positions
   and both reasons, and it is remembered in `.spar/state/contested.json`, so
@@ -503,9 +501,10 @@ a pull request somebody else started on a branch called anything at all is found
 and continued rather than duplicated. Running spar again on work in progress is
 always a resume, never a restart. A lookup that fails is an error for that issue
 rather than an answer, since "no pull request exists" is the answer that makes
-spar implement over the top of somebody's work. spar also says when the list
-filled its page, and when the base is not the default branch, where GitHub does
-not record closing links at all.
+spar implement over the top of somebody's work. When the open pull request list
+fills its page of 500, spar asks the issue for its linked pull requests instead
+of reading the cut-off list as none. spar also says when the base is not the
+default branch, where GitHub does not record closing links at all.
 
 If a branch carries pushed commits that no open pull request accounts for, spar
 refuses rather than force pushing over them, and says how to recover.

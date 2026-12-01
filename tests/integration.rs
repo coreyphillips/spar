@@ -2151,11 +2151,12 @@ exit 1
         .any(|entry| entry.title == "Legacy point"));
 }
 
-/// `spar resume <target>` on PR #70, which closes `links`, with every local
-/// issue reading as "Requirements of local issue N". Returns what the first
-/// reviewer was asked, which is all the run gets to: the agent then fails.
+/// `spar <args>` against PR #70, which closes `links`, where #42 is an issue
+/// and every local issue reads as "Requirements of local issue N". Returns
+/// every prompt the reviewers were given, and the run's output. Each reviewer
+/// fails, which ends the pull request's loop after its first review.
 #[cfg(unix)]
-fn first_review_prompt_on_linked_pr(tag: &str, links: &str, target: &str) -> String {
+fn first_review_prompt_on_linked_pr(tag: &str, links: &str, args: &[&str]) -> (String, String) {
     let fx = repo(tag);
     git(&fx.work, &["checkout", "-q", "-b", "feature"]);
     commit(&fx.work, "export.txt", "csv\n", "Add the export");
@@ -2210,18 +2211,14 @@ esac
     )
     .unwrap();
 
-    let (ok, out, err) = spar_with_path(
-        &[
-            "resume",
-            target,
-            "--config",
-            config.to_str().unwrap(),
-            "--repo",
-            fx.work.to_str().unwrap(),
-        ],
-        &fx.dir,
-        &bin,
-    );
+    let mut argv = args.to_vec();
+    argv.extend([
+        "--config",
+        config.to_str().unwrap(),
+        "--repo",
+        fx.work.to_str().unwrap(),
+    ]);
+    let (ok, out, err) = spar_with_path(&argv, &fx.dir, &bin);
 
     assert!(!ok, "the reviewer exits deliberately:\n{out}\n{err}");
     let prompts = std::fs::read_to_string(&prompts).unwrap_or_default();
@@ -2229,7 +2226,7 @@ esac
         prompts.contains("Review the changes on this branch"),
         "no review was asked for:\n{prompts}\n{out}\n{err}"
     );
-    prompts
+    (prompts, format!("{out}{err}"))
 }
 
 /// A link to another repository's #41 names a number that means a different
@@ -2237,10 +2234,10 @@ esac
 #[cfg(unix)]
 #[test]
 fn resuming_a_pr_reads_its_local_closing_issue_not_a_foreign_one_listed_first() {
-    let prompts = first_review_prompt_on_linked_pr(
+    let (prompts, _) = first_review_prompt_on_linked_pr(
         "resume-foreign-link-first",
         r#"[{"number":41,"url":"https://github.com/someone/other/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#,
-        "70",
+        &["resume", "70"],
     );
 
     assert!(
@@ -2260,10 +2257,10 @@ fn resuming_a_pr_reads_its_local_closing_issue_not_a_foreign_one_listed_first() 
 #[cfg(unix)]
 #[test]
 fn resuming_a_pr_that_closes_only_foreign_issues_reads_no_local_issue() {
-    let prompts = first_review_prompt_on_linked_pr(
+    let (prompts, _) = first_review_prompt_on_linked_pr(
         "resume-foreign-link-only",
         r#"[{"number":41,"url":"https://github.com/someone/other/issues/41"}]"#,
-        "70",
+        &["resume", "70"],
     );
 
     assert!(!prompts.contains("as filed"), "{prompts}");
@@ -2277,10 +2274,10 @@ fn resuming_a_pr_that_closes_only_foreign_issues_reads_no_local_issue() {
 #[cfg(unix)]
 #[test]
 fn resuming_the_pr_found_for_an_issue_reads_that_issue() {
-    let prompts = first_review_prompt_on_linked_pr(
+    let (prompts, _) = first_review_prompt_on_linked_pr(
         "resume-requested-issue",
         r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#,
-        "42",
+        &["resume", "42"],
     );
 
     assert!(
@@ -2293,12 +2290,75 @@ fn resuming_the_pr_found_for_an_issue_reads_that_issue() {
     );
 }
 
+/// Naming the issue and its PR together, where the PR lists #41 first. The PR
+/// is reviewed once, against #42, and never against #41's checklist.
+#[cfg(unix)]
+fn assert_named_pr_reviewed_for_named_issue(tag: &str, command: &str) {
+    let (prompts, log) = first_review_prompt_on_linked_pr(
+        tag,
+        r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#,
+        &[command, "42", "70", "--auto-merge"],
+    );
+
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+    let resumed = log
+        .lines()
+        .filter(|line| {
+            line.contains("PR #70: no prior spar state") || line.contains("PR #70: resuming at")
+        })
+        .count();
+    assert_eq!(1, resumed, "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn running_an_issue_and_its_pr_reviews_the_pr_for_that_issue() {
+    assert_named_pr_reviewed_for_named_issue("run-issue-and-pr", "run");
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_an_issue_and_its_pr_reviews_the_pr_once_for_that_issue() {
+    assert_named_pr_reviewed_for_named_issue("resume-issue-and-pr", "resume");
+}
+
 /// The PR also closes #41, and reviewing against that checklist instead
 /// could approve and merge it for the wrong issue.
 #[cfg(unix)]
 #[test]
 fn resuming_for_an_issue_that_cannot_be_read_reviews_nothing() {
-    let fx = repo("resume-requested-issue-unreadable");
+    assert_unreadable_issue_reviews_nothing("resume-requested-issue-unreadable", &["resume", "42"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn running_an_unreadable_issue_and_its_pr_reviews_nothing() {
+    assert_unreadable_issue_reviews_nothing(
+        "run-issue-and-pr-unreadable",
+        &["run", "42", "70", "--auto-merge"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_an_unreadable_issue_and_its_pr_reviews_nothing() {
+    assert_unreadable_issue_reviews_nothing(
+        "resume-issue-and-pr-unreadable",
+        &["resume", "42", "70", "--auto-merge"],
+    );
+}
+
+/// `spar <args>` where PR #70 closes #41 and #42, and #42 cannot be read.
+#[cfg(unix)]
+fn assert_unreadable_issue_reviews_nothing(tag: &str, args: &[&str]) {
+    let fx = repo(tag);
     git(&fx.work, &["checkout", "-q", "-b", "feature"]);
     commit(&fx.work, "export.txt", "csv\n", "Add the export");
     git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
@@ -2308,7 +2368,12 @@ fn resuming_for_an_issue_that_cannot_be_read_reviews_nothing() {
     let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#;
     let gh = r#"#!/bin/sh
 case "$1 $2" in
-  "api "*) printf 'issue\n' ;;
+  "api "*)
+    case "$*" in
+      *"/issues/42"*) printf 'issue\n' ;;
+      *) printf 'pr\n' ;;
+    esac
+    ;;
   "pr view")
     printf '%s\n' '{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":LINKS,"isCrossRepository":false}'
     ;;
@@ -2345,18 +2410,14 @@ esac
     )
     .unwrap();
 
-    let (ok, out, err) = spar_with_path(
-        &[
-            "resume",
-            "42",
-            "--config",
-            config.to_str().unwrap(),
-            "--repo",
-            fx.work.to_str().unwrap(),
-        ],
-        &fx.dir,
-        &bin,
-    );
+    let mut argv = args.to_vec();
+    argv.extend([
+        "--config",
+        config.to_str().unwrap(),
+        "--repo",
+        fx.work.to_str().unwrap(),
+    ]);
+    let (ok, out, err) = spar_with_path(&argv, &fx.dir, &bin);
 
     assert!(!ok, "{out}\n{err}");
     assert!(!prompts.exists(), "an agent ran:\n{out}\n{err}");

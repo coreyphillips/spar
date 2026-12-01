@@ -13,7 +13,7 @@ use crate::checkin;
 use crate::clock;
 use crate::code;
 use crate::config::{self, Config};
-use crate::error::Result;
+use crate::error::{Result, SparError};
 use crate::followups;
 use crate::listen;
 use crate::model::{Issue, IssueRun, ItemKind, Plan, PlanItem, Status};
@@ -984,20 +984,34 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 prs
             };
             let sorted = classify(&repo, &numbers)?;
+            // Only a named issue can be on a named pull request, so with none
+            // there is nothing to look up.
+            let covered = if sorted.issues.is_empty() {
+                BTreeMap::new()
+            } else {
+                issues_covered_by(&repo, &sorted.prs)
+            };
             let mut results = Vec::new();
-            for number in sorted.prs {
-                results.push(review::resume_pr(
+            for number in &sorted.prs {
+                for issue in named_issues_on(*number, &sorted.issues, &covered) {
+                    log!(
+                        "#{issue} is what PR #{number} closes, and both were given, so it is \
+                         continued there once"
+                    );
+                }
+                results.push(resume_named_pr(
                     &agents,
                     &cfg,
                     &repo,
-                    number,
-                    None,
+                    *number,
+                    &sorted.issues,
+                    &covered,
                     next_actor.as_deref(),
                 ));
             }
             // An issue number handed to `resume` is not a mistake worth
             // refusing over. If work is already open for it, continue that.
-            for number in sorted.issues {
+            for number in issues_not_on_named_prs(&sorted.issues, &covered) {
                 match repo
                     .try_open_pr_for_issue(number, cfg.base_branch())
                     .map(OpenPr::into_pr)
@@ -1017,13 +1031,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                                 Some(&issue),
                                 next_actor.as_deref(),
                             )),
-                            Err(e) => {
-                                logwarn!("#{number}: {e}");
-                                let mut failed = IssueRun::new(number, format!("#{number}"));
-                                failed.status = Status::Error;
-                                failed.notes.push(format!("could not read the issue: {e}"));
-                                results.push(failed);
-                            }
+                            Err(e) => results.push(unreadable_issue(number, pr.number, &e)),
                         }
                     }
                     Ok(None) => logwarn!(
@@ -1096,18 +1104,20 @@ fn run_targets(
             self::numbers(&sorted.prs)
         );
         let covered = issues_covered_by(repo, &sorted.prs);
-        for (issue, pr) in covered.iter().filter(|(i, _)| issues.contains(i)) {
-            log!(
-                "#{issue} is what PR #{pr} closes, and both were given, so it is \
-                 continued there rather than implemented again"
-            );
+        for pr in &sorted.prs {
+            for issue in named_issues_on(*pr, &issues, &covered) {
+                log!(
+                    "#{issue} is what PR #{pr} closes, and both were given, so it is \
+                     continued there rather than implemented again"
+                );
+            }
         }
-        issues = issues_not_on_named_prs(&issues, &covered);
         for number in &sorted.prs {
-            let run = review::resume_pr(agents, cfg, repo, *number, None, None);
+            let run = resume_named_pr(agents, cfg, repo, *number, &issues, &covered, None);
             progress.finished(&run);
             results.push(run);
         }
+        issues = issues_not_on_named_prs(&issues, &covered);
     }
 
     if let Err(e) = work_issues(
@@ -1793,7 +1803,8 @@ fn classify(repo: &Repo, numbers: &[i64]) -> Result<Sorted> {
     Ok(sorted)
 }
 
-/// Which named issues a named pull request already carries, and which one.
+/// The issues each named pull request closes in its own repository, keyed by
+/// the pull request.
 ///
 /// Naming both an issue and the pull request that closes it is the ordinary way
 /// to say "finish this one". Working both would continue the same pull request
@@ -1805,16 +1816,18 @@ fn classify(repo: &Repo, numbers: &[i64]) -> Result<Sorted> {
 /// evidence that it closes nothing, and skipping an issue on a guess is the
 /// worse mistake: continuing the same pull request twice is visible and wastes
 /// calls, while silently dropping an issue looks like spar ignored it.
-fn issues_covered_by(repo: &Repo, prs: &[i64]) -> BTreeMap<i64, i64> {
+fn issues_covered_by(repo: &Repo, prs: &[i64]) -> BTreeMap<i64, Vec<i64>> {
     let mut covered = BTreeMap::new();
     for number in prs {
         match repo.pr_view(*number) {
             Ok(view) => {
-                for issue in &view.closing_issues_references {
-                    if issue.is_in_repository_of(&view.url) {
-                        covered.insert(issue.number, *number);
-                    }
-                }
+                let closes = view
+                    .closing_issues_references
+                    .iter()
+                    .filter(|issue| issue.is_in_repository_of(&view.url))
+                    .map(|issue| issue.number)
+                    .collect();
+                covered.insert(*number, closes);
             }
             Err(e) => logwarn!(
                 "#{number}: could not read which issue(s) it closes, so none are skipped: {}",
@@ -1825,14 +1838,63 @@ fn issues_covered_by(repo: &Repo, prs: &[i64]) -> BTreeMap<i64, i64> {
     covered
 }
 
-/// The named issues still worth triaging once the named pull requests have
-/// taken the ones they close.
-fn issues_not_on_named_prs(issues: &[i64], covered: &BTreeMap<i64, i64>) -> Vec<i64> {
+/// The named issues that named pull request `pr` closes.
+fn named_issues_on(pr: i64, issues: &[i64], covered: &BTreeMap<i64, Vec<i64>>) -> Vec<i64> {
+    let Some(closes) = covered.get(&pr) else {
+        return Vec::new();
+    };
     issues
         .iter()
         .copied()
-        .filter(|issue| !covered.contains_key(issue))
+        .filter(|issue| closes.contains(issue))
         .collect()
+}
+
+/// The named issues still worth working once the named pull requests have
+/// taken the ones they close.
+fn issues_not_on_named_prs(issues: &[i64], covered: &BTreeMap<i64, Vec<i64>>) -> Vec<i64> {
+    issues
+        .iter()
+        .copied()
+        .filter(|issue| !covered.values().any(|closes| closes.contains(issue)))
+        .collect()
+}
+
+/// Continue a named pull request, judged against the one named issue it
+/// closes when there is exactly one.
+///
+/// Left to itself, the review reads the first issue the pull request closes,
+/// which need not be the one asked for, and could approve and merge against
+/// that checklist instead. So an issue that cannot be read stops the pull
+/// request before any review starts.
+fn resume_named_pr(
+    agents: &[Agent],
+    cfg: &Config,
+    repo: &Repo,
+    pr: i64,
+    issues: &[i64],
+    covered: &BTreeMap<i64, Vec<i64>>,
+    holder: Option<&str>,
+) -> IssueRun {
+    let &[number] = named_issues_on(pr, issues, covered).as_slice() else {
+        return review::resume_pr(agents, cfg, repo, pr, None, holder);
+    };
+    match repo.read_issue(number) {
+        Ok(issue) => review::resume_pr(agents, cfg, repo, pr, Some(&issue), holder),
+        Err(e) => unreadable_issue(number, pr, &e),
+    }
+}
+
+/// The result for an issue whose pull request was left alone because the
+/// issue itself could not be read.
+fn unreadable_issue(number: i64, pr: i64, e: &SparError) -> IssueRun {
+    logwarn!("#{number}: {e}, so PR #{pr} was not continued");
+    let mut failed = IssueRun::new(number, format!("#{number}"));
+    failed.status = Status::Error;
+    failed.notes.push(format!(
+        "could not read the issue, so PR #{pr} was not continued: {e}"
+    ));
+    failed
 }
 
 fn make_plan(
@@ -3792,8 +3854,40 @@ mod min_number_tests {
 mod run_targets_tests {
     use super::*;
 
-    fn covered(pairs: &[(i64, i64)]) -> BTreeMap<i64, i64> {
-        pairs.iter().copied().collect()
+    /// `(issue, pr)` pairs, as each pull request's closing issues.
+    fn covered(pairs: &[(i64, i64)]) -> BTreeMap<i64, Vec<i64>> {
+        let mut covered: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (issue, pr) in pairs {
+            covered.entry(*pr).or_default().push(*issue);
+        }
+        covered
+    }
+
+    /// `spar run 42 70`, where PR #70 closes #41 first and #42 second. The
+    /// pull request is reviewed against #42, the one asked for.
+    #[test]
+    fn a_named_pull_request_is_judged_against_the_named_issue_it_closes() {
+        let closes = covered(&[(41, 70), (42, 70)]);
+
+        assert_eq!(vec![42], named_issues_on(70, &[42], &closes));
+    }
+
+    #[test]
+    fn a_named_pull_request_closing_no_named_issue_has_none() {
+        let closes = covered(&[(41, 70)]);
+
+        assert!(named_issues_on(70, &[42], &closes).is_empty());
+        assert!(named_issues_on(71, &[41], &closes).is_empty());
+    }
+
+    /// Each pull request closing the same named issue is judged against it.
+    #[test]
+    fn two_named_pull_requests_closing_one_named_issue_both_have_it() {
+        let closes = covered(&[(42, 70), (42, 71)]);
+
+        assert_eq!(vec![42], named_issues_on(70, &[42], &closes));
+        assert_eq!(vec![42], named_issues_on(71, &[42], &closes));
+        assert!(issues_not_on_named_prs(&[42], &closes).is_empty());
     }
 
     /// The run this comes from: `spar run 786 783 784 771`, where #786 is the

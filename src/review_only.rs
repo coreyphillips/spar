@@ -1232,6 +1232,7 @@ fn write_record(
         rechecks: 0,
         verdict,
         posted,
+        issue: reviewed.issue.map(|issue| issue.number),
     };
     if let Err(e) = repo.write_review_record(number, &record) {
         logdim!("could not record the review of PR #{number}: {e}");
@@ -1529,16 +1530,32 @@ fn recheck_inner(
             log!(
                 "PR #{pr_number}: the review on record was never posted, so this is a fresh review"
             );
-            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode, issue));
+            return Ok(fresh_instead(
+                agents, cfg, repo, pr_number, mode, issue, NO_RECORD,
+            ));
         }
         None => {
             log!("PR #{pr_number}: no review on record, so this is a fresh review");
-            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode, issue));
+            return Ok(fresh_instead(
+                agents, cfg, repo, pr_number, mode, issue, NO_RECORD,
+            ));
         }
     };
     let pr: PrView = repo.pr_view(pr_number)?;
     if !pr.is_open() {
         bail!("PR #{pr_number} is {}", pr.state.to_lowercase());
+    }
+    // A second look only reads what changed since, so a review of another
+    // issue's requirements would leave this one's never checked.
+    let closing = pr.local_closing_issue();
+    let recorded_for = record.issue.or(closing);
+    if recorded_for != issue.map(|i| i.number).or(closing) {
+        let what = recorded_for.map_or("no issue".to_string(), |n| format!("issue #{n}"));
+        log!("PR #{pr_number}: the review on record was for {what}, so this is a fresh review");
+        let note = format!("the review on record was for {what}, so this was a fresh review");
+        return Ok(fresh_instead(
+            agents, cfg, repo, pr_number, mode, issue, &note,
+        ));
     }
     let mut state = IssueRun::new(pr_number, pr.title.clone());
     state.pr = Some(pr.url.clone());
@@ -1597,6 +1614,8 @@ fn recheck_inner(
     Ok(state)
 }
 
+const NO_RECORD: &str = "no posted review was on record, so this was a fresh review";
+
 fn fresh_instead(
     agents: &[Agent],
     cfg: &Config,
@@ -1604,14 +1623,14 @@ fn fresh_instead(
     pr_number: i64,
     mode: RecheckMode,
     issue: Option<&Issue>,
+    note: &str,
 ) -> IssueRun {
     let opts = ReviewOpts {
         dry_run: mode.dry_run,
         verdict: mode.verdict_on_fallback,
     };
     let mut run = review_pr(agents, cfg, repo, pr_number, opts, issue);
-    run.notes
-        .push("no posted review was on record, so this was a fresh review".into());
+    run.notes.push(note.to_string());
     run
 }
 
@@ -2385,6 +2404,7 @@ fn record_after_recheck(
         rechecks: before.rechecks + 1,
         verdict,
         posted: true,
+        issue: before.issue,
     }
 }
 
@@ -3889,6 +3909,7 @@ mod recheck_tests {
             rechecks: 0,
             verdict: Some(ReviewVerdict::RequestChanges),
             posted: true,
+            issue: None,
         }
     }
 

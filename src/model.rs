@@ -1516,6 +1516,10 @@ pub struct ReviewRecord {
     /// does not count as a review to take a second look after.
     #[serde(default)]
     pub posted: bool,
+    /// The issue the operator asked for, when the review was found from it.
+    /// None means the pull request's own first closing issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<i64>,
 }
 
 pub const REVIEW_RECORD_VERSION: u32 = 1;
@@ -2360,6 +2364,7 @@ mod review_record_tests {
             rechecks: 2,
             verdict: Some(ReviewVerdict::RequestChanges),
             posted: true,
+            issue: Some(42),
         };
         let text = serde_json::to_string_pretty(&record).unwrap();
         assert!(text.contains("\"standing\": \"corroborated\""), "{text}");

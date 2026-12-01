@@ -2368,14 +2368,17 @@ esac
 
 /// `spar review 42 <args>` where #42's open PR is #70, which closes #41 first
 /// and #42 second. Every local issue reads as "Requirements of local issue N"
-/// except `unreadable`, which fails. Returns whether spar succeeded, what the
-/// reviewers were asked (empty when none ran), and the output. The reviewers
-/// exit without answering, so the run ends at the first prompt.
+/// except `unreadable`, which fails. With `recorded_for`, a posted review of
+/// the current head, made for that issue, is on record. Returns whether spar
+/// succeeded, what the reviewers were asked (empty when none ran), and the
+/// output. The reviewers exit without answering, so the run ends at the first
+/// prompt.
 #[cfg(unix)]
 fn review_by_issue_number(
     tag: &str,
     args: &[&str],
     unreadable: Option<i64>,
+    recorded_for: Option<i64>,
 ) -> (bool, String, String) {
     let fx = repo(tag);
     git(&fx.work, &["checkout", "-q", "-b", "feature"]);
@@ -2387,6 +2390,11 @@ fn review_by_issue_number(
     );
     let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
     git(&fx.work, &["checkout", "-q", "main"]);
+    if let Some(issue) = recorded_for {
+        let mut record = blocking_record(&head);
+        record["issue"] = issue.into();
+        write_record(&fx, 70, &record);
+    }
 
     let bin = fx.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -2463,7 +2471,8 @@ esac
 #[cfg(unix)]
 #[test]
 fn reviewing_the_pr_found_for_an_issue_reads_that_issue() {
-    let (ok, prompts, out) = review_by_issue_number("review-requested-issue", &["--dry-run"], None);
+    let (ok, prompts, out) =
+        review_by_issue_number("review-requested-issue", &["--dry-run"], None, None);
 
     assert!(!ok, "the reviewers exit deliberately:\n{out}");
     assert!(
@@ -2489,8 +2498,12 @@ fn reviewing_the_pr_found_for_an_issue_reads_that_issue() {
 #[cfg(unix)]
 #[test]
 fn rechecking_the_pr_found_for_an_issue_reads_that_issue() {
-    let (ok, prompts, out) =
-        review_by_issue_number("recheck-requested-issue", &["--recheck", "--dry-run"], None);
+    let (ok, prompts, out) = review_by_issue_number(
+        "recheck-requested-issue",
+        &["--recheck", "--dry-run"],
+        None,
+        None,
+    );
 
     assert!(!ok, "the reviewers exit deliberately:\n{out}");
     assert!(
@@ -2516,11 +2529,59 @@ fn reviewing_for_an_issue_that_cannot_be_read_reviews_nothing() {
         "review-requested-issue-unreadable",
         &["--verdict"],
         Some(42),
+        None,
     );
 
     assert!(!ok, "{out}");
     assert!(prompts.is_empty(), "an agent ran:\n{prompts}\n{out}");
     assert!(out.contains("could not read the issue"), "{out}");
+}
+
+/// A second look reads only what changed since the review on record, so one
+/// made for #41 cannot stand in for a review against #42.
+#[cfg(unix)]
+#[test]
+fn rechecking_for_an_issue_reviews_afresh_over_a_review_of_another() {
+    let (ok, prompts, out) = review_by_issue_number(
+        "recheck-other-issue",
+        &["--recheck", "--dry-run"],
+        None,
+        Some(41),
+    );
+
+    assert!(!ok, "the reviewers exit deliberately:\n{out}");
+    assert!(
+        out.contains("the review on record was for issue #41, so this is a fresh review"),
+        "{out}"
+    );
+    assert!(
+        prompts.contains("Review pull request #70 against"),
+        "no fresh review was asked for:\n{prompts}\n{out}"
+    );
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+}
+
+/// Two issues that share a pull request get it reviewed once, so a later
+/// review in the same run cannot replace the first one's verdict.
+#[cfg(unix)]
+#[test]
+fn reviewing_two_issues_with_one_pr_reviews_it_once() {
+    let (ok, prompts, out) =
+        review_by_issue_number("review-two-issues-one-pr", &["41", "--dry-run"], None, None);
+
+    assert!(!ok, "the reviewers exit deliberately:\n{out}");
+    assert!(out.contains("is already being reviewed"), "{out}");
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "a second review ran:\n{prompts}"
+    );
 }
 
 #[cfg(unix)]

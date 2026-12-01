@@ -1227,6 +1227,20 @@ fn review_loop(
     mut open_findings: Vec<Finding>,
 ) -> Result<()> {
     let base = cfg.base_branch().to_string();
+    // The ref spar itself compares against, which is what the reviewer has to
+    // be told to compare against. In a linked worktree the local branch is
+    // whatever the primary checkout last had: often behind origin, sometimes
+    // ahead of it with unpushed commits, and either way not the base this
+    // branch was built from. Resolved before anything is persisted or
+    // reviewed, since an approval of a review whose diff failed can merge.
+    let pr = ctx.pr_number;
+    let base_ref = repo.resolve_base_ref(&ctx.work_dir, &base).map_err(|e| {
+        e.with_message(format!(
+            "could not resolve `{base}`, the base selected for PR #{pr}: {} PR #{pr} was not \
+             reviewed or merged.",
+            e.last_line()
+        ))
+    })?;
     // Never the agent that made the last commit, on entry and after every
     // round. An approval or a deadlock ends the round with nothing edited, so
     // those paths persist it unchanged.
@@ -1249,12 +1263,6 @@ fn review_loop(
         first.saturating_sub(1),
         &holder,
     )?;
-    // The ref spar itself compares against, which is what the reviewer has to
-    // be told to compare against. In a linked worktree the local branch is
-    // whatever the primary checkout last had: often behind origin, sometimes
-    // ahead of it with unpushed commits, and either way not the base this
-    // branch was built from.
-    let base_ref = repo.base_ref(&ctx.work_dir, &base);
 
     // The head the last review in this invocation read. Empty until one has
     // run, and in-invocation on purpose: a resumed run's closing pass reads what

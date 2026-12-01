@@ -3940,6 +3940,34 @@ impl Repo {
         remote
     }
 
+    /// `base_ref`, fetching `origin/<base>` when it is missing and failing
+    /// when nothing resolves to a commit.
+    ///
+    /// For a review that can end in a merge. An unresolved ref only fails the
+    /// reviewer's diff, and the reviewer can still approve, so this has to be
+    /// settled before the review starts. A release branch created after the
+    /// last fetch is the usual way to get here.
+    pub(crate) fn resolve_base_ref(&self, cwd: &Path, base: &str) -> Result<String> {
+        let remote = format!("origin/{base}");
+        if self.rev_exists(cwd, &remote) {
+            return Ok(remote);
+        }
+        let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
+        let fetched = self.git(&["fetch", "--no-tags", "origin", &refspec]);
+        if self.rev_exists(cwd, &remote) {
+            return Ok(remote);
+        }
+        let fetch_error = fetched
+            .err()
+            .map(|e| format!(" Fetching it from origin failed: {}", e.last_line()))
+            .unwrap_or_default();
+        if self.rev_exists(cwd, base) {
+            logdim!("origin/{base} does not resolve, comparing against local {base}.{fetch_error}");
+            return Ok(base.to_string());
+        }
+        bail!("neither origin/{base} nor local branch {base} resolves to a commit.{fetch_error}")
+    }
+
     fn rev_exists(&self, cwd: &Path, refname: &str) -> bool {
         let spec = format!("{refname}^{{commit}}");
         !self

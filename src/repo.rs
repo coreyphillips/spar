@@ -3947,25 +3947,34 @@ impl Repo {
     /// reviewer's diff, and the reviewer can still approve, so this has to be
     /// settled before the review starts. A release branch created after the
     /// last fetch is the usual way to get here.
+    ///
+    /// Returns a full refname. A short `origin/<base>` resolves to a local
+    /// branch of that name before the remote-tracking ref, so it can name a
+    /// different commit than the one checked here.
     pub(crate) fn resolve_base_ref(&self, cwd: &Path, base: &str) -> Result<String> {
-        let remote = format!("origin/{base}");
-        if self.rev_exists(cwd, &remote) {
+        let remote = format!("refs/remotes/origin/{base}");
+        if self.exact_commit_ref_exists(cwd, &remote)? {
             return Ok(remote);
         }
-        let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
+        let refspec = format!("+refs/heads/{base}:{remote}");
         let fetched = self.git(&["fetch", "--no-tags", "origin", &refspec]);
-        if self.rev_exists(cwd, &remote) {
+        if self.exact_commit_ref_exists(cwd, &remote)? {
             return Ok(remote);
         }
         let fetch_error = fetched
             .err()
             .map(|e| format!(" Fetching it from origin failed: {}", e.last_line()))
             .unwrap_or_default();
-        if self.rev_exists(cwd, base) {
+        let local = format!("refs/heads/{base}");
+        if self.exact_commit_ref_exists(cwd, &local)? {
             logdim!("origin/{base} does not resolve, comparing against local {base}.{fetch_error}");
-            return Ok(base.to_string());
+            return Ok(local);
         }
         bail!("neither origin/{base} nor local branch {base} resolves to a commit.{fetch_error}")
+    }
+
+    fn exact_commit_ref_exists(&self, cwd: &Path, refname: &str) -> Result<bool> {
+        Ok(self.exact_ref_exists_checked(cwd, refname)? && self.rev_exists(cwd, refname))
     }
 
     fn rev_exists(&self, cwd: &Path, refname: &str) -> bool {
@@ -10737,6 +10746,30 @@ mod tests {
         let path = repo.worktree_for_pr_head(number).unwrap();
         let checkpoint = repo.worktree_checkpoint(&path).unwrap();
         (ReviewFixture { root }, repo, path, checkpoint)
+    }
+
+    #[test]
+    fn a_local_branch_named_like_the_remote_base_does_not_hide_an_unfetched_base() {
+        let (fixture, repo, _, _) = review_fixture("shadowed-base", 902);
+        let work = fixture.root.join("work");
+        test_git(&work, &["checkout", "-q", "-b", "release/current"]);
+        std::fs::write(work.join("release.txt"), "release\n").unwrap();
+        test_git(&work, &["add", "release.txt"]);
+        test_git(&work, &["commit", "-q", "-m", "release"]);
+        let release = test_git(&work, &["rev-parse", "HEAD"]);
+        test_git(&work, &["push", "-q", "origin", "release/current"]);
+        test_git(&work, &["checkout", "-q", "main"]);
+        test_git(&work, &["branch", "-q", "-D", "release/current"]);
+        test_git(
+            &work,
+            &["update-ref", "-d", "refs/remotes/origin/release/current"],
+        );
+        test_git(&work, &["branch", "-q", "origin/release/current", "main"]);
+
+        let base = repo.resolve_base_ref(&work, "release/current").unwrap();
+
+        assert_eq!("refs/remotes/origin/release/current", base);
+        assert_eq!(release, test_git(&work, &["rev-parse", &base]));
     }
 
     #[test]

@@ -1653,6 +1653,7 @@ fn review_loop(
         last_round,
         &audited_head,
         &published_head,
+        &base_ref,
     )
 }
 
@@ -1679,6 +1680,7 @@ fn close_out(
     round: u32,
     audited_head: &str,
     published_head: &str,
+    base_ref: &str,
 ) -> Result<()> {
     let stop =
         |state: &mut IssueRun, ledger: &Ledger, open_findings: &[Finding], ending: Ending<'_>| {
@@ -1734,7 +1736,7 @@ fn close_out(
     );
 
     let prompt = close_prompt(
-        &repo.base_ref(&ctx.work_dir, cfg.base_branch()),
+        base_ref,
         ctx.subject,
         &ctx.title,
         &ctx.context,

@@ -969,6 +969,7 @@ fn implement_and_review(
         holder: cfg.other(&holder),
         release: Release::Issue(number),
         criteria,
+        unread_issue: None,
     };
     review_loop(agents, cfg, repo, &ctx, state, ledger, Vec::new())
 }
@@ -1135,10 +1136,24 @@ fn resume_inner(
         }
     }
 
-    let linked = requested
-        .is_none()
-        .then(|| crate::review_only::linked_issue(repo, &pr))
-        .flatten();
+    let mut unread_issue = None;
+    let linked = match requested {
+        Some(_) => None,
+        None => match crate::review_only::linked_issue(repo, &pr) {
+            Ok(linked) => linked,
+            Err(e) => {
+                if cfg.loop_cfg.auto_merge {
+                    logwarn!(
+                        "PR #{pr_number}: {e}. Reviewing without it, and it will not be merged."
+                    );
+                } else {
+                    logdim!("PR #{pr_number}: {e}");
+                }
+                unread_issue = Some(e);
+                None
+            }
+        },
+    };
     let issue = requested.or(linked.as_ref());
 
     let ctx = LoopCtx {
@@ -1156,6 +1171,7 @@ fn resume_inner(
         criteria: issue
             .map(|issue| tracker::criteria(issue.body_text()))
             .unwrap_or_default(),
+        unread_issue,
     };
 
     let outcome = review_loop(
@@ -1206,6 +1222,9 @@ struct LoopCtx {
     release: Release,
     /// The issue's unchecked task list items, read from its whole body.
     criteria: Vec<Item>,
+    /// Why the issue the pull request closes could not be read, when it could
+    /// not. The review then ran without it, so nothing it approves is merged.
+    unread_issue: Option<SparError>,
 }
 
 impl LoopCtx {
@@ -1958,6 +1977,21 @@ fn ensure_reviewed_base(
     ))
 }
 
+/// Refuse to merge a pull request whose review never saw the issue it closes.
+///
+/// Reading the issue again here would not help: the rounds that approved the
+/// change were already judged without its body or checklist.
+fn ensure_issue_read(pr_number: i64, unread: Option<&SparError>) -> Result<()> {
+    let Some(e) = unread else {
+        return Ok(());
+    };
+    Err(e.with_message(format!(
+        "{}, so PR #{pr_number} was reviewed without the issue it closes. Refusing to merge it. \
+         Run `spar resume {pr_number}` again once the issue can be read.",
+        e.last_line()
+    )))
+}
+
 /// End the run on a pass: post, persist, leave draft, and merge if asked.
 ///
 /// Extracted because the closing pass ends the same way a round does. Written
@@ -1980,6 +2014,7 @@ fn approve(
     if cfg.loop_cfg.auto_merge {
         // Before anything is posted, so a refusal leaves the pull request as
         // it was rather than announced as approved and out of draft.
+        ensure_issue_read(ctx.pr_number, ctx.unread_issue.as_ref())?;
         ensure_reviewed_base(
             ctx.pr_number,
             reviewed_base,
@@ -4694,6 +4729,21 @@ mod tests {
         assert!(ensure_reviewed_head(36, "abc123", "abc123").is_ok());
         let error = ensure_reviewed_head(36, "abc123", "def456").unwrap_err();
         assert!(error.to_string().contains("unread head"));
+    }
+
+    #[test]
+    fn merging_refuses_a_review_that_never_read_its_issue() {
+        assert!(ensure_issue_read(70, None).is_ok());
+
+        let unread = spar_err!("could not read issue #42: HTTP 502: Bad Gateway");
+        let error = ensure_issue_read(70, Some(&unread))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("could not read issue #42: HTTP 502: Bad Gateway, so PR #70"),
+            "{error}"
+        );
+        assert!(error.contains("Refusing to merge it."), "{error}");
     }
 
     #[test]

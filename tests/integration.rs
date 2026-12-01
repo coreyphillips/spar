@@ -2366,6 +2366,124 @@ esac
     );
 }
 
+/// `spar resume 70 --auto-merge` on PR #70, which closes local #42, with every
+/// review clean. `issue_readable` decides whether `gh issue view 42` answers or
+/// fails. Returns whether spar succeeded, what it said, and every gh call.
+#[cfg(unix)]
+fn auto_merge_resume_on_linked_pr(tag: &str, issue_readable: bool) -> (bool, String, String) {
+    let fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "export.txt", "csv\n", "Add the export");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = fx.dir.join("gh.log");
+    let gh = r#"#!/bin/sh
+printf '%s\n' "$*" >> CALLS
+case "$1 $2" in
+  "api "*)
+    case "$*" in
+      *"/issues/42"*) printf 'issue\n' ;;
+      *) printf 'pr\n' ;;
+    esac
+    ;;
+  "pr view")
+    case "$*" in
+      *"--json headRefOid") printf '{"headRefOid":"HEAD_OID"}\n' ;;
+      *"--json baseRefName") printf '{"baseRefName":"main"}\n' ;;
+      *"--json state") printf '{"state":"OPEN"}\n' ;;
+      *) printf '%s\n' '{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[{"number":42,"url":"https://github.com/example/project/issues/42"}],"isCrossRepository":false}' ;;
+    esac
+    ;;
+  "issue view")
+    if [ "READABLE" != yes ]; then
+      printf '%s\n' 'HTTP 502: Bad Gateway' >&2
+      exit 1
+    fi
+    printf '%s\n' '{"number":42,"title":"Export","body":"Export the rows as CSV.","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/42"}'
+    ;;
+  "pr merge"|"pr ready"|"pr comment") : ;;
+  *) printf '[]\n' ;;
+esac
+"#
+    .replace("CALLS", &format!("{:?}", calls.display().to_string()))
+    .replace("HEAD_OID", &head)
+    .replace("READABLE", if issue_readable { "yes" } else { "no" });
+    executable(&bin.join("gh"), &gh);
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        r#"#!/bin/sh
+case "$1" in
+  *"Review the changes on this branch"*)
+    printf '%s\n' '{"verdict":"approve","next_action":"merge","summary":"Export works","findings":[]}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let config = fx.dir.join("spar.toml");
+    let command = serde_json::to_string(agent.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\n\
+             [style]\npr_comments = \"none\"\n"
+        ),
+    )
+    .unwrap();
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "resume",
+            "70",
+            "--auto-merge",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    (ok, format!("{out}{err}"), calls)
+}
+
+/// Without this, the failing case below would pass on a fixture that never
+/// reaches a merge at all.
+#[cfg(unix)]
+#[test]
+fn resuming_a_pr_with_auto_merge_merges_it_once_its_issue_was_read() {
+    let (ok, said, calls) = auto_merge_resume_on_linked_pr("resume-automerge-issue-read", true);
+
+    assert!(ok, "{said}");
+    assert!(calls.contains("issue view 42"), "{calls}");
+    assert!(calls.contains("pr merge 70"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_a_pr_with_auto_merge_does_not_merge_when_its_issue_cannot_be_read() {
+    let (ok, said, calls) = auto_merge_resume_on_linked_pr("resume-automerge-issue-unread", false);
+
+    assert!(!ok, "{said}");
+    assert!(calls.contains("issue view 42"), "{calls}");
+    assert!(
+        said.contains(
+            "could not read issue #42: HTTP 502: Bad Gateway, so PR #70 was reviewed without the \
+             issue it closes. Refusing to merge it."
+        ),
+        "{said}"
+    );
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(!calls.contains("pr ready"), "{calls}");
+}
+
 #[cfg(unix)]
 fn assert_failed_reset_was_not_published(fx: &Fixture, before: &str, error: &str) {
     assert_eq!(before, pushed_head(fx));

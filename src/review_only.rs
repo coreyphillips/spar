@@ -347,9 +347,16 @@ pub(crate) fn context_for(
     pr: &PrView,
     requested: Option<&Issue>,
 ) -> String {
+    // A review that merges nothing loses only the prompt's context to a failed
+    // read, so it is said and passed over.
     let linked = requested
         .is_none()
-        .then(|| linked_issue(repo, pr))
+        .then(|| {
+            linked_issue(repo, pr)
+                .map_err(|e| logdim!("PR #{}: {e}", pr.number))
+                .ok()
+                .flatten()
+        })
         .flatten();
     context_with(cfg, pr, requested.or(linked.as_ref()))
 }
@@ -368,15 +375,15 @@ pub(crate) fn context_with(cfg: &Config, pr: &PrView, issue: Option<&Issue>) -> 
     crate::review::context_block(issue.number, &issue.url, &text.text, &pr.body)
 }
 
-/// The issue a pull request closes in its own repository, read back. A link
-/// to another repository's issue names a number that means something else
-/// here, so it is never read. A failure to read costs the prompts their
-/// context and nothing else, so it is said and passed over.
-pub(crate) fn linked_issue(repo: &Repo, pr: &PrView) -> Option<Issue> {
-    let number = pr.local_closing_issue()?;
-    repo.read_issue(number)
-        .map_err(|e| logdim!("could not read issue #{number} for PR #{}: {e}", pr.number))
-        .ok()
+/// The issue a pull request closes in its own repository, read back, or none
+/// when it closes nothing here. A link to another repository's issue names a
+/// number that means something else here, so it is never read. A failed read
+/// is returned rather than treated as no issue: a run that merges must not
+/// mistake one for the other.
+pub(crate) fn linked_issue(repo: &Repo, pr: &PrView) -> Result<Option<Issue>> {
+    pr.local_closing_issue()
+        .map(|number| repo.read_issue(number))
+        .transpose()
 }
 
 /// What the agents answered, with the two failures that matter told apart: a

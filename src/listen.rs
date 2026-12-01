@@ -1550,6 +1550,7 @@ fn dispatch(
                 requested: p.triggers.contains(&Trigger::ReviewRequested),
                 verdict_on_fallback: cfg.listen.verdicts,
             },
+            None,
         ),
         Action::Review => review_only::review_pr(
             agents,

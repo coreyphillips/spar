@@ -1516,6 +1516,10 @@ pub struct ReviewRecord {
     /// does not count as a review to take a second look after.
     #[serde(default)]
     pub posted: bool,
+    /// The issue whose requirements the review was given. None when it had
+    /// none, or when the record predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<i64>,
 }
 
 pub const REVIEW_RECORD_VERSION: u32 = 1;
@@ -1920,11 +1924,18 @@ impl PrView {
     /// runs the other way: a link read as local by mistake hands the reviewers
     /// an unrelated issue's requirements.
     pub fn local_closing_issue(&self) -> Option<i64> {
-        let here = repository_of(&self.url)?;
+        self.local_closing_issues().next()
+    }
+
+    /// Every issue this pull request closes in its own repository, in the
+    /// order listed, read as strictly as [`Self::local_closing_issue`].
+    pub fn local_closing_issues(&self) -> impl Iterator<Item = i64> + '_ {
+        let here = repository_of(&self.url);
         self.closing_issues_references
             .iter()
-            .find(|linked| {
-                repository_of(&linked.url).is_some_and(|it| it.eq_ignore_ascii_case(here))
+            .filter(move |linked| match (here, repository_of(&linked.url)) {
+                (Some(here), Some(it)) => it.eq_ignore_ascii_case(here),
+                _ => false,
             })
             .map(|linked| linked.number)
     }
@@ -2360,6 +2371,7 @@ mod review_record_tests {
             rechecks: 2,
             verdict: Some(ReviewVerdict::RequestChanges),
             posted: true,
+            issue: Some(42),
         };
         let text = serde_json::to_string_pretty(&record).unwrap();
         assert!(text.contains("\"standing\": \"corroborated\""), "{text}");

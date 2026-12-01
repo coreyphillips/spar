@@ -552,34 +552,83 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 items
             };
             let sorted = classify(&repo, &numbers)?;
-            let mut targets = sorted.prs;
+            // Each pull request once, with the issue it was found from when it
+            // was. A repeat would be reviewed again without that issue.
+            let mut targets: Vec<(i64, Option<i64>)> = Vec::new();
+            for pr in sorted.prs {
+                if !targets.iter().any(|(n, _)| *n == pr) {
+                    targets.push((pr, None));
+                }
+            }
+            let mut results = Vec::new();
+            let mut shared = BTreeSet::new();
             for number in sorted.issues {
                 match repo
                     .try_open_pr_for_issue(number, cfg.base_branch())
                     .map(OpenPr::into_pr)
                 {
-                    Ok(Some(pr)) => {
-                        log!("#{number} is an issue; reviewing its open PR {}", pr.url);
-                        targets.push(pr.number);
-                    }
+                    Ok(Some(pr)) => match targets.iter_mut().find(|(n, _)| *n == pr.number) {
+                        // Named by number as well: the issue still decides
+                        // which requirements it is reviewed against.
+                        Some((_, asked @ None)) => {
+                            log!("#{number} is an issue; reviewing its open PR {}", pr.url);
+                            *asked = Some(number);
+                        }
+                        // The same issue named again.
+                        Some((_, Some(first))) if *first == number => {}
+                        // A review is against one issue, and a second verdict
+                        // in the run would replace the first. Either alone
+                        // could approve what the other issue rejects.
+                        Some((_, Some(first))) => {
+                            let note = format!(
+                                "#{number} and #{first} share open PR {}, and one review \
+                                 cannot be against both, so it was not reviewed",
+                                pr.url
+                            );
+                            logwarn!("{note}");
+                            let mut failed = IssueRun::new(number, format!("#{number}"));
+                            failed.status = Status::Error;
+                            failed.notes.push(note);
+                            results.push(failed);
+                            shared.insert(pr.number);
+                        }
+                        None => {
+                            log!("#{number} is an issue; reviewing its open PR {}", pr.url);
+                            targets.push((pr.number, Some(number)));
+                        }
+                    },
                     Ok(None) => {
                         logwarn!("#{number} is an issue with no open pull request to review")
                     }
                     Err(e) => logwarn!("#{number}: {e}"),
                 }
             }
-            let mut results = Vec::new();
-            for number in targets {
+            targets.retain(|(n, _)| !shared.contains(n));
+            for (number, asked) in targets {
+                // The pull request can close other issues too. Without the
+                // one asked for, the review would fall back to another
+                // closing issue's requirements and could post a verdict
+                // against those, so stop here instead.
+                let issue = match asked {
+                    None => None,
+                    Some(asked) => match repo.read_issue(asked) {
+                        Ok(issue) => Some(issue),
+                        Err(e) => {
+                            results.push(unreadable_issue(asked, &e));
+                            continue;
+                        }
+                    },
+                };
                 results.push(if recheck {
                     let mode = review_only::RecheckMode {
                         dry_run,
                         requested: false,
                         verdict_on_fallback: verdict,
                     };
-                    review_only::recheck_pr(&agents, &cfg, &repo, number, mode)
+                    review_only::recheck_pr(&agents, &cfg, &repo, number, mode, issue.as_ref())
                 } else {
                     let opts = review_only::ReviewOpts { dry_run, verdict };
-                    review_only::review_pr(&agents, &cfg, &repo, number, opts, None)
+                    review_only::review_pr(&agents, &cfg, &repo, number, opts, issue.as_ref())
                 });
             }
             if results.is_empty() {
@@ -1017,13 +1066,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                                 Some(&issue),
                                 next_actor.as_deref(),
                             )),
-                            Err(e) => {
-                                logwarn!("#{number}: {e}");
-                                let mut failed = IssueRun::new(number, format!("#{number}"));
-                                failed.status = Status::Error;
-                                failed.notes.push(format!("could not read the issue: {e}"));
-                                results.push(failed);
-                            }
+                            Err(e) => results.push(unreadable_issue(number, &e)),
                         }
                     }
                     Ok(None) => logwarn!(
@@ -1039,6 +1082,16 @@ fn dispatch(cli: Cli) -> Result<i32> {
             Ok(report(&results, &cfg, &repo))
         }
     }
+}
+
+/// The result for an issue whose open pull request was found but which could
+/// not itself be read, so nothing ran on that pull request for it.
+fn unreadable_issue(number: i64, e: &crate::error::SparError) -> IssueRun {
+    logwarn!("#{number}: {e}");
+    let mut failed = IssueRun::new(number, format!("#{number}"));
+    failed.status = Status::Error;
+    failed.notes.push(format!("could not read the issue: {e}"));
+    failed
 }
 
 // ---------------------------------------------------------------------------

@@ -283,7 +283,18 @@ fn run_phases(
     // The ref spar compares against, not the bare branch name: in a linked
     // worktree the local branch is whatever the primary checkout last had.
     let base_ref = repo.base_ref(work_dir, base);
-    let context = context_for(cfg, repo, pr, reviewed.issue);
+    // The record names the issue actually used, so a later second look can
+    // tell whether it is against the same one.
+    let linked = reviewed
+        .issue
+        .is_none()
+        .then(|| linked_issue(repo, pr))
+        .flatten();
+    let reviewed = Reviewed {
+        issue: reviewed.issue.or(linked.as_ref()),
+        ..reviewed
+    };
+    let context = context_with(cfg, pr, reviewed.issue);
     let prompt = fill(
         REVIEW_ONLY_PROMPT,
         &[
@@ -1232,6 +1243,7 @@ fn write_record(
         rechecks: 0,
         verdict,
         posted,
+        issue: reviewed.issue.map(|issue| issue.number),
     };
     if let Err(e) = repo.write_review_record(number, &record) {
         logdim!("could not record the review of PR #{number}: {e}");
@@ -1497,15 +1509,16 @@ answers stays open, and say so in the reasoning.";
 
 /// Take a second look at a reviewed pull request: rule on the earlier points,
 /// review what landed since, and submit a verdict. Falls back to a fresh review
-/// when there is no posted review on record.
+/// when there is no posted review on record. `issue` is as for [`review_pr`].
 pub fn recheck_pr(
     agents: &[Agent],
     cfg: &Config,
     repo: &Repo,
     pr_number: i64,
     mode: RecheckMode,
+    issue: Option<&Issue>,
 ) -> IssueRun {
-    match recheck_inner(agents, cfg, repo, pr_number, mode) {
+    match recheck_inner(agents, cfg, repo, pr_number, mode, issue) {
         Ok(state) => state,
         Err(e) => {
             log!("PR #{pr_number} recheck failed: {e}");
@@ -1520,6 +1533,7 @@ fn recheck_inner(
     repo: &Repo,
     pr_number: i64,
     mode: RecheckMode,
+    issue: Option<&Issue>,
 ) -> Result<IssueRun> {
     let record = match repo.read_review_record(pr_number) {
         Some(record) if record.posted => record,
@@ -1527,16 +1541,27 @@ fn recheck_inner(
             log!(
                 "PR #{pr_number}: the review on record was never posted, so this is a fresh review"
             );
-            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode));
+            return Ok(fresh_instead(
+                agents, cfg, repo, pr_number, mode, issue, NO_RECORD,
+            ));
         }
         None => {
             log!("PR #{pr_number}: no review on record, so this is a fresh review");
-            return Ok(fresh_instead(agents, cfg, repo, pr_number, mode));
+            return Ok(fresh_instead(
+                agents, cfg, repo, pr_number, mode, issue, NO_RECORD,
+            ));
         }
     };
     let pr: PrView = repo.pr_view(pr_number)?;
     if !pr.is_open() {
         bail!("PR #{pr_number} is {}", pr.state.to_lowercase());
+    }
+    if let Some(why) = afresh_because(record.issue, issue.map(|i| i.number)) {
+        log!("PR #{pr_number}: {why}, so this is a fresh review");
+        let note = format!("{why}, so this was a fresh review");
+        return Ok(fresh_instead(
+            agents, cfg, repo, pr_number, mode, issue, &note,
+        ));
     }
     let mut state = IssueRun::new(pr_number, pr.title.clone());
     state.pr = Some(pr.url.clone());
@@ -1559,6 +1584,22 @@ fn recheck_inner(
         what_is_new(moved, said.len()),
         record.short_head()
     );
+    // Asked by pull request number, the look stays with the issue the review
+    // on record was against, whichever closing issue is listed first now.
+    // Another issue's requirements would rule on points made against this one.
+    // Once the pull request closes other issues and not that one, it is for
+    // those now, and the look reads the first, as a fresh review would. With
+    // no closing link at all, as on a base other than the default, the record
+    // is the only answer.
+    let linked: Vec<i64> = pr.local_closing_issues().collect();
+    let recorded_issue;
+    let issue = match (issue, record.issue) {
+        (None, Some(number)) if linked.is_empty() || linked.contains(&number) => {
+            recorded_issue = repo.read_issue(number)?;
+            Some(&recorded_issue)
+        }
+        (issue, _) => issue,
+    };
 
     let started = clock::now_secs();
     let base = base_of(cfg, &pr);
@@ -1582,6 +1623,7 @@ fn recheck_inner(
         head: &head,
         started,
         mode,
+        issue,
     };
     let outcome = recheck_phases(agents, cfg, repo, &look, &mut state);
     outcome?;
@@ -1594,20 +1636,35 @@ fn recheck_inner(
     Ok(state)
 }
 
+const NO_RECORD: &str = "no posted review was on record, so this was a fresh review";
+
+/// Why a second look asked for by an issue cannot follow the review on
+/// record, when it cannot. A second look reads only what changed since, so a
+/// review against any other issue, or one that does not say, leaves the rest
+/// of the change never checked against the issue asked for.
+fn afresh_because(recorded: Option<i64>, asked: Option<i64>) -> Option<String> {
+    match (recorded, asked?) {
+        (Some(recorded), asked) if recorded == asked => None,
+        (Some(recorded), _) => Some(format!("the review on record was for issue #{recorded}")),
+        (None, _) => Some("the review on record names no issue".to_string()),
+    }
+}
+
 fn fresh_instead(
     agents: &[Agent],
     cfg: &Config,
     repo: &Repo,
     pr_number: i64,
     mode: RecheckMode,
+    issue: Option<&Issue>,
+    note: &str,
 ) -> IssueRun {
     let opts = ReviewOpts {
         dry_run: mode.dry_run,
         verdict: mode.verdict_on_fallback,
     };
-    let mut run = review_pr(agents, cfg, repo, pr_number, opts, None);
-    run.notes
-        .push("no posted review was on record, so this was a fresh review".into());
+    let mut run = review_pr(agents, cfg, repo, pr_number, opts, issue);
+    run.notes.push(note.to_string());
     run
 }
 
@@ -1778,6 +1835,9 @@ struct Look<'a> {
     head: &'a str,
     started: u64,
     mode: RecheckMode,
+    /// The issue asked for, else the one the review on record was against.
+    /// None leaves it to the pull request's first closing issue.
+    issue: Option<&'a Issue>,
 }
 
 fn recheck_phases(
@@ -1794,7 +1854,7 @@ fn recheck_phases(
     let prompt = recheck_prompt(
         pr,
         &base_ref,
-        &context_for(cfg, repo, pr, None),
+        &context_for(cfg, repo, pr, look.issue),
         look.delta,
         &earlier,
         look.said,
@@ -2378,6 +2438,7 @@ fn record_after_recheck(
         rechecks: before.rechecks + 1,
         verdict,
         posted: true,
+        issue: before.issue,
     }
 }
 
@@ -3314,6 +3375,23 @@ mod tests {
 mod recheck_tests {
     use super::*;
 
+    #[test]
+    fn a_second_look_by_issue_needs_a_review_on_record_for_that_issue() {
+        assert_eq!(afresh_because(Some(42), Some(42)), None);
+        assert_eq!(
+            afresh_because(Some(41), Some(42)).as_deref(),
+            Some("the review on record was for issue #41")
+        );
+        // A record that does not say could have been against any issue.
+        assert_eq!(
+            afresh_because(None, Some(42)).as_deref(),
+            Some("the review on record names no issue")
+        );
+        // By pull request number, the look follows whatever is on record.
+        assert_eq!(afresh_because(Some(41), None), None);
+        assert_eq!(afresh_because(None, None), None);
+    }
+
     fn recorded(
         severity: Severity,
         title: &str,
@@ -3882,6 +3960,7 @@ mod recheck_tests {
             rechecks: 0,
             verdict: Some(ReviewVerdict::RequestChanges),
             posted: true,
+            issue: None,
         }
     }
 

@@ -387,8 +387,9 @@ neither sees the other's answer. Then reconcile mechanically:
 - Both say do, it is scheduled.
 - Both say skip, the shared reasoning is posted and the issue is closed as not
   planned. Turn that off with `close_skipped = false`. An issue is closed only
-  once GitHub has said no pull request is open for it, so one that has a pull
-  request stays open. So does one whose lookup fails, and the report says why.
+  once GitHub has said no pull request is open for it, in this repository or
+  any other that links to it, so one that has a pull request stays open. So
+  does one whose lookup fails, and the report says why.
 - They disagree, that issue is parked for you and the run continues. One agent
   never overrules the other. The terminal report lists it with both positions
   and both reasons, and it is remembered in `.spar/state/contested.json`, so

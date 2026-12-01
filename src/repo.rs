@@ -5987,10 +5987,65 @@ impl Repo {
     /// failure here is GitHub declining to say, not a repository it cannot
     /// reach.
     ///
-    /// `gh api` asks gh's default host rather than the remote's, so the query
-    /// goes to the host in `listed_url`, one of the rows the list returned.
+    /// `listed_url` is one of the rows the list returned, for its host.
     fn closing_pr_for_issue(&self, issue: i64, base: &str, listed_url: &str) -> Result<OpenPr> {
-        let host = host_of(listed_url)
+        let (rows, complete) =
+            self.closing_prs(issue, listed_url, |e| refused_pr_lookup(issue, e))?;
+        if let Some(pr) = linked_pr_on_base(&rows, issue, base)? {
+            return Ok(OpenPr::Found(pr));
+        }
+        if !complete {
+            bail!(
+                "#{issue} has more open pull requests linked to it than one page holds, so spar \
+                 cannot tell whether one is open into `{base}`."
+            );
+        }
+        Ok(OpenPr::None)
+    }
+
+    /// An open pull request in any repository that GitHub links to close
+    /// `issue`, asked of the issue whatever the size of the open list.
+    ///
+    /// For deciding whether the issue may be closed. `try_open_pr_for_issue`
+    /// passes over a pull request in another repository, since `run` cannot
+    /// resume it, but a fix open anywhere is a reason to leave the issue open.
+    /// `issue_url` is the issue's own, for its host.
+    pub fn open_pr_closing_issue_anywhere(
+        &self,
+        issue: i64,
+        issue_url: &str,
+    ) -> Result<Option<PrRef>> {
+        let (rows, complete) = self.closing_prs(issue, issue_url, |e| {
+            spar_err!(
+                "could not read the pull requests linked to #{issue}: {}",
+                e.last_line()
+            )
+        })?;
+        if let Some(row) = rows.first() {
+            return Ok(Some(row.pr_ref()));
+        }
+        if !complete {
+            bail!(
+                "#{issue} has more pull requests linked to it than one page holds, so spar \
+                 cannot tell whether one is open."
+            );
+        }
+        Ok(None)
+    }
+
+    /// The open pull requests `CLOSING_PRS_QUERY` links to `issue`, in any
+    /// repository, and whether that is all of them. `refused` words a failed
+    /// gh call for the caller.
+    ///
+    /// `gh api` asks gh's default host rather than the remote's, so the query
+    /// goes to the host of `url`, an issue or pull request in this repository.
+    fn closing_prs(
+        &self,
+        issue: i64,
+        url: &str,
+        refused: impl FnOnce(&crate::error::SparError) -> crate::error::SparError,
+    ) -> Result<(Vec<LinkedPrRow>, bool)> {
+        let host = host_of(url)
             .ok_or_else(|| spar_err!("could not tell which GitHub host holds #{issue}"))?;
         let text = self
             .gh(&[
@@ -6007,19 +6062,9 @@ impl Repo {
                 "-f",
                 &format!("query={CLOSING_PRS_QUERY}"),
             ])
-            .map_err(|e| refused_pr_lookup(issue, &e))?;
-        let (rows, complete) = parse_closing_prs(&text, issue)
-            .ok_or_else(|| spar_err!("could not read the pull requests linked to #{issue}"))?;
-        if let Some(pr) = linked_pr_on_base(&rows, issue, base)? {
-            return Ok(OpenPr::Found(pr));
-        }
-        if !complete {
-            bail!(
-                "#{issue} has more open pull requests linked to it than one page holds, so spar \
-                 cannot tell whether one is open into `{base}`."
-            );
-        }
-        Ok(OpenPr::None)
+            .map_err(|e| refused(&e))?;
+        parse_closing_prs(&text, issue)
+            .ok_or_else(|| spar_err!("could not read the pull requests linked to #{issue}"))
     }
 
     /// What to do when GitHub would not say whether a pull request exists.

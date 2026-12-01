@@ -1357,7 +1357,7 @@ fn work_issues(
                 break;
             }
         };
-        let closed = act_on_plan(cfg, repo, &plan, stopped);
+        let closed = act_on_plan(cfg, repo, &plan, &fetched, stopped);
         repo.remember_contested(&plan.contested);
         for item in &plan.contested {
             parked.push(format!(
@@ -1952,14 +1952,25 @@ fn make_plan(
 ///
 /// Nor is an issue unless GitHub has just said no pull request is open for it.
 /// A lookup that failed is not that answer, and the issue is left open with a
-/// stopped note saying why. Returns the issues it closed.
-fn act_on_plan(cfg: &Config, repo: &Repo, plan: &Plan, stopped: &mut Vec<String>) -> BTreeSet<i64> {
+/// stopped note saying why. `issues` are the ones the plan was made from.
+/// Returns the issues it closed.
+fn act_on_plan(
+    cfg: &Config,
+    repo: &Repo,
+    plan: &Plan,
+    issues: &[Issue],
+    stopped: &mut Vec<String>,
+) -> BTreeSet<i64> {
     let mut closed = BTreeSet::new();
     for item in &plan.skipped {
         let body = review::skip_comment(item, &repo.style);
+        let url = issues
+            .iter()
+            .find(|issue| issue.number == item.issue)
+            .map_or("", |issue| issue.url.as_str());
         let close = cfg.loop_cfg.close_skipped
             && !item.tracker
-            && nothing_open_for(cfg, repo, item.issue, stopped);
+            && nothing_open_for(cfg, repo, item.issue, url, stopped);
         let outcome = if close {
             repo.close_issue(item.issue, &body)
         } else {
@@ -1983,10 +1994,25 @@ fn act_on_plan(cfg: &Config, repo: &Repo, plan: &Plan, stopped: &mut Vec<String>
     closed
 }
 
-/// Whether GitHub said outright that no pull request is open for `issue`.
-fn nothing_open_for(cfg: &Config, repo: &Repo, issue: i64, stopped: &mut Vec<String>) -> bool {
+/// Whether GitHub said outright that no pull request is open for `issue`, at
+/// `url`, in this repository or any other.
+///
+/// The issue's own links are asked too, because the open list holds only this
+/// repository's pull requests and `try_open_pr_for_issue` drops one from
+/// another, which `run` cannot resume but which would still close the issue.
+fn nothing_open_for(
+    cfg: &Config,
+    repo: &Repo,
+    issue: i64,
+    url: &str,
+    stopped: &mut Vec<String>,
+) -> bool {
     let why = match repo.try_open_pr_for_issue(issue, cfg.base_branch()) {
-        Ok(OpenPr::None) => return true,
+        Ok(OpenPr::None) => match repo.open_pr_closing_issue_anywhere(issue, url) {
+            Ok(None) => return true,
+            Ok(Some(pr)) => format!("{} is open for it", pr.url),
+            Err(e) => e.to_string(),
+        },
         Ok(OpenPr::Found(pr)) => {
             log!("  left #{issue} open, {} is open for it", pr.url);
             return false;

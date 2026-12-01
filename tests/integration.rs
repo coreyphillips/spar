@@ -2293,6 +2293,79 @@ fn resuming_the_pr_found_for_an_issue_reads_that_issue() {
     );
 }
 
+/// The PR also closes #41, and reviewing against that checklist instead
+/// could approve and merge it for the wrong issue.
+#[cfg(unix)]
+#[test]
+fn resuming_for_an_issue_that_cannot_be_read_reviews_nothing() {
+    let fx = repo("resume-requested-issue-unreadable");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "export.txt", "csv\n", "Add the export");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#;
+    let gh = r#"#!/bin/sh
+case "$1 $2" in
+  "api "*) printf 'issue\n' ;;
+  "pr view")
+    printf '%s\n' '{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":LINKS,"isCrossRepository":false}'
+    ;;
+  "pr list")
+    printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","baseRefName":"main","closingIssuesReferences":LINKS}]'
+    ;;
+  "issue view")
+    case "$3" in
+      42) echo "issue view failed" >&2; exit 1 ;;
+      *) printf '{"number":%s,"title":"Issue %s","body":"Requirements of local issue %s","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/%s"}\n' "$3" "$3" "$3" "$3" ;;
+    esac
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+    executable(&bin.join("gh"), &gh.replace("LINKS", links));
+    let prompts = fx.dir.join("prompts.log");
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {:?}\nexit 1\n",
+            prompts.display().to_string()
+        ),
+    );
+    let config = fx.dir.join("spar.toml");
+    let command = serde_json::to_string(agent.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{command}, \"{{prompt}}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "resume",
+            "42",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    assert!(!ok, "{out}\n{err}");
+    assert!(!prompts.exists(), "an agent ran:\n{out}\n{err}");
+    assert!(
+        format!("{out}{err}").contains("could not read the issue"),
+        "{out}\n{err}"
+    );
+}
+
 #[cfg(unix)]
 fn assert_failed_reset_was_not_published(fx: &Fixture, before: &str, error: &str) {
     assert_eq!(before, pushed_head(fx));

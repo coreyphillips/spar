@@ -1005,19 +1005,26 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     Ok(Some(pr)) => {
                         log!("#{number} is an issue; continuing its open PR {}", pr.url);
                         // The pull request can close other issues too, and
-                        // this is the one asked for.
-                        let issue = repo
-                            .read_issue(number)
-                            .map_err(|e| logwarn!("#{number}: {e}"))
-                            .ok();
-                        results.push(review::resume_pr(
-                            &agents,
-                            &cfg,
-                            &repo,
-                            pr.number,
-                            issue.as_ref(),
-                            next_actor.as_deref(),
-                        ));
+                        // this is the one asked for. Without it, review would
+                        // fall back to another closing issue's checklist and
+                        // could merge against that, so stop here instead.
+                        match repo.read_issue(number) {
+                            Ok(issue) => results.push(review::resume_pr(
+                                &agents,
+                                &cfg,
+                                &repo,
+                                pr.number,
+                                Some(&issue),
+                                next_actor.as_deref(),
+                            )),
+                            Err(e) => {
+                                logwarn!("#{number}: {e}");
+                                let mut failed = IssueRun::new(number, format!("#{number}"));
+                                failed.status = Status::Error;
+                                failed.notes.push(format!("could not read the issue: {e}"));
+                                results.push(failed);
+                            }
+                        }
                     }
                     Ok(None) => logwarn!(
                         "#{number} is an issue with no open pull request. Use `spar run {number}` \

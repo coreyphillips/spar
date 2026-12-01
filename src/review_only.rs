@@ -40,9 +40,9 @@ use crate::config::{Call, Config, PrComments};
 use crate::error::{ErrorKind, Result};
 use crate::jsonx::exact_finding_key as finding_key;
 use crate::model::{
-    Adjudication, AdjudicationDoc, Finding, InlineComment, IssueRun, Judged, LiveHead, PrView,
-    RecheckDoc, RecheckRuling, RecordedFinding, Review, ReviewRecord, ReviewVerdict, Ruling,
-    Severity, Standing, Status, REVIEW_RECORD_VERSION,
+    Adjudication, AdjudicationDoc, Finding, InlineComment, Issue, IssueRun, Judged, LiveHead,
+    PrView, RecheckDoc, RecheckRuling, RecordedFinding, Review, ReviewRecord, ReviewVerdict,
+    Ruling, Severity, Standing, Status, REVIEW_RECORD_VERSION,
 };
 use crate::repo::{Hunks, Repo, WorktreeCheckpoint};
 use crate::style::{self, Style};
@@ -148,15 +148,17 @@ pub struct RecheckMode {
     pub verdict_on_fallback: bool,
 }
 
-/// Review a pull request without changing it.
+/// Review a pull request without changing it. `issue` is the one the operator
+/// asked for, when the pull request was found from it.
 pub fn review_pr(
     agents: &[Agent],
     cfg: &Config,
     repo: &Repo,
     pr_number: i64,
     opts: ReviewOpts,
+    issue: Option<&Issue>,
 ) -> IssueRun {
-    match review_inner(agents, cfg, repo, pr_number, opts) {
+    match review_inner(agents, cfg, repo, pr_number, opts, issue) {
         Ok(state) => state,
         Err(e) => {
             log!("PR #{pr_number} review failed: {e}");
@@ -188,6 +190,7 @@ fn review_inner(
     repo: &Repo,
     pr_number: i64,
     opts: ReviewOpts,
+    issue: Option<&Issue>,
 ) -> Result<IssueRun> {
     let pr: PrView = repo.pr_view(pr_number)?;
     if pr.is_merged() {
@@ -234,6 +237,7 @@ fn review_inner(
             head: &head,
             started,
             opts,
+            issue,
         },
     );
     outcome?;
@@ -255,6 +259,7 @@ struct Reviewed<'a> {
     head: &'a str,
     started: u64,
     opts: ReviewOpts,
+    issue: Option<&'a Issue>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +283,7 @@ fn run_phases(
     // The ref spar compares against, not the bare branch name: in a linked
     // worktree the local branch is whatever the primary checkout last had.
     let base_ref = repo.base_ref(work_dir, base);
-    let context = context_for(cfg, repo, pr);
+    let context = context_for(cfg, repo, pr, reviewed.issue);
     let prompt = fill(
         REVIEW_ONLY_PROMPT,
         &[
@@ -332,30 +337,46 @@ pub(crate) fn names_of(agents: &[Agent]) -> String {
 /// the change, as every pass that judges the branch is handed them. The
 /// reviewer is asked whether the change does what it claims, and both halves
 /// of that question were once missing from the prompt.
-pub(crate) fn context_for(cfg: &Config, repo: &Repo, pr: &PrView) -> String {
-    let linked = pr.closing_issues_references.first().map(|r| r.number);
-    let (issue_body, issue_url) = match linked.map(|n| repo.read_issue(n)) {
-        Some(Ok(issue)) => {
-            let text = crate::comments::issue_for_prompt(
-                &issue,
-                cfg.loop_cfg.max_issue_chars,
-                cfg.loop_cfg.checkin_trust,
-            );
-            text.report(&format!("PR #{}", pr.number));
-            (text.text, issue.url)
-        }
-        Some(Err(e)) => {
-            logdim!("could not read the linked issue for PR #{}: {e}", pr.number);
-            (String::new(), String::new())
-        }
-        None => (String::new(), String::new()),
+///
+/// `requested` is the issue the operator asked for, when the pull request was
+/// found from it. It wins over the closing links, since a pull request can
+/// close more than one issue.
+pub(crate) fn context_for(
+    cfg: &Config,
+    repo: &Repo,
+    pr: &PrView,
+    requested: Option<&Issue>,
+) -> String {
+    let linked = requested
+        .is_none()
+        .then(|| linked_issue(repo, pr))
+        .flatten();
+    context_with(cfg, pr, requested.or(linked.as_ref()))
+}
+
+/// The same, for an issue already settled on, or none.
+pub(crate) fn context_with(cfg: &Config, pr: &PrView, issue: Option<&Issue>) -> String {
+    let Some(issue) = issue else {
+        return crate::review::context_block(pr.number, "", "", &pr.body);
     };
-    crate::review::context_block(
-        linked.unwrap_or(pr.number),
-        &issue_url,
-        &issue_body,
-        &pr.body,
-    )
+    let text = crate::comments::issue_for_prompt(
+        issue,
+        cfg.loop_cfg.max_issue_chars,
+        cfg.loop_cfg.checkin_trust,
+    );
+    text.report(&format!("PR #{}", pr.number));
+    crate::review::context_block(issue.number, &issue.url, &text.text, &pr.body)
+}
+
+/// The issue a pull request closes in its own repository, read back. A link
+/// to another repository's issue names a number that means something else
+/// here, so it is never read. A failure to read costs the prompts their
+/// context and nothing else, so it is said and passed over.
+pub(crate) fn linked_issue(repo: &Repo, pr: &PrView) -> Option<Issue> {
+    let number = pr.local_closing_issue()?;
+    repo.read_issue(number)
+        .map_err(|e| logdim!("could not read issue #{number} for PR #{}: {e}", pr.number))
+        .ok()
 }
 
 /// What the agents answered, with the two failures that matter told apart: a
@@ -1584,7 +1605,7 @@ fn fresh_instead(
         dry_run: mode.dry_run,
         verdict: mode.verdict_on_fallback,
     };
-    let mut run = review_pr(agents, cfg, repo, pr_number, opts);
+    let mut run = review_pr(agents, cfg, repo, pr_number, opts, None);
     run.notes
         .push("no posted review was on record, so this was a fresh review".into());
     run
@@ -1773,7 +1794,7 @@ fn recheck_phases(
     let prompt = recheck_prompt(
         pr,
         &base_ref,
-        &context_for(cfg, repo, pr),
+        &context_for(cfg, repo, pr, None),
         look.delta,
         &earlier,
         look.said,

@@ -1911,6 +1911,23 @@ impl PrView {
     pub fn is_merged(&self) -> bool {
         self.state.eq_ignore_ascii_case("merged")
     }
+
+    /// The first issue this pull request closes whose URL puts it in the pull
+    /// request's own repository, the only place its number can be read back.
+    ///
+    /// Stricter than `IssueRef::is_in_repository_of`, which counts a link it
+    /// cannot place as local so as not to hide a pull request. Here the cost
+    /// runs the other way: a link read as local by mistake hands the reviewers
+    /// an unrelated issue's requirements.
+    pub fn local_closing_issue(&self) -> Option<i64> {
+        let here = repository_of(&self.url)?;
+        self.closing_issues_references
+            .iter()
+            .find(|linked| {
+                repository_of(&linked.url).is_some_and(|it| it.eq_ignore_ascii_case(here))
+            })
+            .map(|linked| linked.number)
+    }
 }
 
 /// What a review after the merge reads from `gh pr view`: every `PrView` field
@@ -2217,6 +2234,42 @@ mod tests {
         assert!(issue_at("not a url").is_in_repository_of(pr));
         assert!(issue_at("https://github.com/someone/other/issues/42").is_in_repository_of(""));
         assert!(issue_at("https://github.com/someone/other/issues/42").is_in_repository_of("u70"));
+    }
+
+    fn pr_closing(url: &str, linked: &[(i64, &str)]) -> PrView {
+        serde_json::from_value(serde_json::json!({
+            "number": 70,
+            "url": url,
+            "closingIssuesReferences": linked
+                .iter()
+                .map(|(number, url)| serde_json::json!({"number": number, "url": url}))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_local_closing_issue_skips_a_foreign_link_listed_first() {
+        let pr = pr_closing(
+            "https://github.com/example/project/pull/70",
+            &[
+                (41, "https://github.com/someone/other/issues/41"),
+                (42, "https://github.com/Example/Project/issues/42"),
+                (43, "https://github.com/example/project/issues/43"),
+            ],
+        );
+        assert_eq!(Some(42), pr.local_closing_issue());
+    }
+
+    #[test]
+    fn no_local_closing_issue_when_every_link_is_foreign_or_unplaced() {
+        let here = "https://github.com/example/project/pull/70";
+        let foreign = (41, "https://github.com/someone/other/issues/41");
+        assert_eq!(None, pr_closing(here, &[foreign]).local_closing_issue());
+        assert_eq!(None, pr_closing(here, &[(42, "")]).local_closing_issue());
+        assert_eq!(None, pr_closing(here, &[]).local_closing_issue());
+        let local = (42, "https://github.com/example/project/issues/42");
+        assert_eq!(None, pr_closing("", &[local]).local_closing_issue());
     }
 }
 

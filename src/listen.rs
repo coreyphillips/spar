@@ -1560,6 +1560,7 @@ fn dispatch(
                 dry_run: false,
                 verdict: cfg.listen.verdicts,
             },
+            None,
         ),
         Action::Checkin { reply_only } => checkin::checkin_pr(
             agents,

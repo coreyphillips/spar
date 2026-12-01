@@ -579,7 +579,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     review_only::recheck_pr(&agents, &cfg, &repo, number, mode)
                 } else {
                     let opts = review_only::ReviewOpts { dry_run, verdict };
-                    review_only::review_pr(&agents, &cfg, &repo, number, opts)
+                    review_only::review_pr(&agents, &cfg, &repo, number, opts, None)
                 });
             }
             if results.is_empty() {
@@ -991,6 +991,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     &cfg,
                     &repo,
                     number,
+                    None,
                     next_actor.as_deref(),
                 ));
             }
@@ -1003,13 +1004,27 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 {
                     Ok(Some(pr)) => {
                         log!("#{number} is an issue; continuing its open PR {}", pr.url);
-                        results.push(review::resume_pr(
-                            &agents,
-                            &cfg,
-                            &repo,
-                            pr.number,
-                            next_actor.as_deref(),
-                        ));
+                        // The pull request can close other issues too, and
+                        // this is the one asked for. Without it, review would
+                        // fall back to another closing issue's checklist and
+                        // could merge against that, so stop here instead.
+                        match repo.read_issue(number) {
+                            Ok(issue) => results.push(review::resume_pr(
+                                &agents,
+                                &cfg,
+                                &repo,
+                                pr.number,
+                                Some(&issue),
+                                next_actor.as_deref(),
+                            )),
+                            Err(e) => {
+                                logwarn!("#{number}: {e}");
+                                let mut failed = IssueRun::new(number, format!("#{number}"));
+                                failed.status = Status::Error;
+                                failed.notes.push(format!("could not read the issue: {e}"));
+                                results.push(failed);
+                            }
+                        }
                     }
                     Ok(None) => logwarn!(
                         "#{number} is an issue with no open pull request. Use `spar run {number}` \
@@ -1089,7 +1104,7 @@ fn run_targets(
         }
         issues = issues_not_on_named_prs(&issues, &covered);
         for number in &sorted.prs {
-            let run = review::resume_pr(agents, cfg, repo, *number, None);
+            let run = review::resume_pr(agents, cfg, repo, *number, None, None);
             progress.finished(&run);
             results.push(run);
         }

@@ -144,7 +144,7 @@ fn review_inner(
             ("{number}", &number.to_string()),
             ("{base}", &base),
             ("{title}", &pr.title),
-            ("{context}", &context_for(cfg, repo, &pr)),
+            ("{context}", &context_for(cfg, repo, &pr, None)),
             ("{fork}", short(&landed.fork)),
             ("{head}", short(&landed.head)),
             ("{merge}", short(&landed.merge)),

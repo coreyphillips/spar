@@ -2151,6 +2151,221 @@ exit 1
         .any(|entry| entry.title == "Legacy point"));
 }
 
+/// `spar resume <target>` on PR #70, which closes `links`, with every local
+/// issue reading as "Requirements of local issue N". Returns what the first
+/// reviewer was asked, which is all the run gets to: the agent then fails.
+#[cfg(unix)]
+fn first_review_prompt_on_linked_pr(tag: &str, links: &str, target: &str) -> String {
+    let fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "export.txt", "csv\n", "Add the export");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = r#"#!/bin/sh
+case "$1 $2" in
+  "api "*)
+    case "$*" in
+      *"/issues/42"*) printf 'issue\n' ;;
+      *) printf 'pr\n' ;;
+    esac
+    ;;
+  "pr view")
+    printf '%s\n' '{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":LINKS,"isCrossRepository":false}'
+    ;;
+  "pr list")
+    case "$*" in
+      *closingIssuesReferences*) printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","baseRefName":"main","closingIssuesReferences":LINKS}]' ;;
+      *) printf '[]\n' ;;
+    esac
+    ;;
+  "issue view")
+    printf '{"number":%s,"title":"Issue %s","body":"Requirements of local issue %s","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/%s"}\n' "$3" "$3" "$3" "$3"
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+    executable(&bin.join("gh"), &gh.replace("LINKS", links));
+    let prompts = fx.dir.join("prompts.log");
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {:?}\nexit 1\n",
+            prompts.display().to_string()
+        ),
+    );
+    let config = fx.dir.join("spar.toml");
+    let command = serde_json::to_string(agent.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nkeep_worktrees = true\n\
+             [style]\npr_comments = \"none\"\n"
+        ),
+    )
+    .unwrap();
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "resume",
+            target,
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    assert!(!ok, "the reviewer exits deliberately:\n{out}\n{err}");
+    let prompts = std::fs::read_to_string(&prompts).unwrap_or_default();
+    assert!(
+        prompts.contains("Review the changes on this branch"),
+        "no review was asked for:\n{prompts}\n{out}\n{err}"
+    );
+    prompts
+}
+
+/// A link to another repository's #41 names a number that means a different
+/// issue here, so it is passed over for the local issue the PR also closes.
+#[cfg(unix)]
+#[test]
+fn resuming_a_pr_reads_its_local_closing_issue_not_a_foreign_one_listed_first() {
+    let prompts = first_review_prompt_on_linked_pr(
+        "resume-foreign-link-first",
+        r#"[{"number":41,"url":"https://github.com/someone/other/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#,
+        "70",
+    );
+
+    assert!(
+        prompts.contains("Issue #42 as filed, at https://github.com/example/project/issues/42"),
+        "{prompts}"
+    );
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_a_pr_that_closes_only_foreign_issues_reads_no_local_issue() {
+    let prompts = first_review_prompt_on_linked_pr(
+        "resume-foreign-link-only",
+        r#"[{"number":41,"url":"https://github.com/someone/other/issues/41"}]"#,
+        "70",
+    );
+
+    assert!(!prompts.contains("as filed"), "{prompts}");
+    assert!(
+        !prompts.contains("Requirements of local issue"),
+        "{prompts}"
+    );
+}
+
+/// The PR closes #41 and #42, and #42 is the one asked for.
+#[cfg(unix)]
+#[test]
+fn resuming_the_pr_found_for_an_issue_reads_that_issue() {
+    let prompts = first_review_prompt_on_linked_pr(
+        "resume-requested-issue",
+        r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#,
+        "42",
+    );
+
+    assert!(
+        prompts.contains("Requirements of local issue 42"),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.contains("Requirements of local issue 41"),
+        "{prompts}"
+    );
+}
+
+/// The PR also closes #41, and reviewing against that checklist instead
+/// could approve and merge it for the wrong issue.
+#[cfg(unix)]
+#[test]
+fn resuming_for_an_issue_that_cannot_be_read_reviews_nothing() {
+    let fx = repo("resume-requested-issue-unreadable");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "export.txt", "csv\n", "Add the export");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#;
+    let gh = r#"#!/bin/sh
+case "$1 $2" in
+  "api "*) printf 'issue\n' ;;
+  "pr view")
+    printf '%s\n' '{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":LINKS,"isCrossRepository":false}'
+    ;;
+  "pr list")
+    printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Export","baseRefName":"main","closingIssuesReferences":LINKS}]'
+    ;;
+  "issue view")
+    case "$3" in
+      42) echo "issue view failed" >&2; exit 1 ;;
+      *) printf '{"number":%s,"title":"Issue %s","body":"Requirements of local issue %s","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/%s"}\n' "$3" "$3" "$3" "$3" ;;
+    esac
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+    executable(&bin.join("gh"), &gh.replace("LINKS", links));
+    let prompts = fx.dir.join("prompts.log");
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {:?}\nexit 1\n",
+            prompts.display().to_string()
+        ),
+    );
+    let config = fx.dir.join("spar.toml");
+    let command = serde_json::to_string(agent.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{command}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{command}, \"{{prompt}}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "resume",
+            "42",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    assert!(!ok, "{out}\n{err}");
+    assert!(!prompts.exists(), "an agent ran:\n{out}\n{err}");
+    assert!(
+        format!("{out}{err}").contains("could not read the issue"),
+        "{out}\n{err}"
+    );
+}
+
 #[cfg(unix)]
 fn assert_failed_reset_was_not_published(fx: &Fixture, before: &str, error: &str) {
     assert_eq!(before, pushed_head(fx));

@@ -579,7 +579,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     review_only::recheck_pr(&agents, &cfg, &repo, number, mode)
                 } else {
                     let opts = review_only::ReviewOpts { dry_run, verdict };
-                    review_only::review_pr(&agents, &cfg, &repo, number, opts)
+                    review_only::review_pr(&agents, &cfg, &repo, number, opts, None)
                 });
             }
             if results.is_empty() {
@@ -991,6 +991,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     &cfg,
                     &repo,
                     number,
+                    None,
                     next_actor.as_deref(),
                 ));
             }
@@ -1003,11 +1004,18 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 {
                     Ok(Some(pr)) => {
                         log!("#{number} is an issue; continuing its open PR {}", pr.url);
+                        // The pull request can close other issues too, and
+                        // this is the one asked for.
+                        let issue = repo
+                            .read_issue(number)
+                            .map_err(|e| logwarn!("#{number}: {e}"))
+                            .ok();
                         results.push(review::resume_pr(
                             &agents,
                             &cfg,
                             &repo,
                             pr.number,
+                            issue.as_ref(),
                             next_actor.as_deref(),
                         ));
                     }
@@ -1089,7 +1097,7 @@ fn run_targets(
         }
         issues = issues_not_on_named_prs(&issues, &covered);
         for number in &sorted.prs {
-            let run = review::resume_pr(agents, cfg, repo, *number, None);
+            let run = review::resume_pr(agents, cfg, repo, *number, None, None);
             progress.finished(&run);
             results.push(run);
         }

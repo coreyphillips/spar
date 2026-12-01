@@ -652,7 +652,7 @@ pub fn run_nth_issue(
                 item.issue,
                 existing.url
             );
-            return resume_pr(agents, cfg, repo, existing.number, None);
+            return resume_pr(agents, cfg, repo, existing.number, Some(issue), None);
         }
         Ok(None) => {}
         Err(e) => {
@@ -980,11 +980,16 @@ fn implement_and_review(
 /// can be reviewed, including work a person or a different tool started, which
 /// is also the cheapest way to adopt spar: no agent writes a feature from
 /// scratch, it only reviews what already exists.
+///
+/// `issue` is the one the operator asked for, when the pull request was found
+/// from it. Without it, the context is the first issue the pull request
+/// closes in its own repository.
 pub fn resume_pr(
     agents: &[Agent],
     cfg: &Config,
     repo: &Repo,
     pr_number: i64,
+    issue: Option<&Issue>,
     holder_override: Option<&str>,
 ) -> IssueRun {
     let failed = |e: SparError| {
@@ -1014,10 +1019,11 @@ pub fn resume_pr(
             repo,
             pr_number,
             crate::review_only::ReviewOpts::default(),
+            issue,
         );
     };
 
-    match resume_inner(agents, cfg, repo, pr, target, holder_override) {
+    match resume_inner(agents, cfg, repo, pr, target, issue, holder_override) {
         Ok(state) => state,
         Err(e) => failed(e),
     }
@@ -1029,6 +1035,7 @@ fn resume_inner(
     repo: &Repo,
     pr: PrView,
     target: PushTarget,
+    requested: Option<&Issue>,
     holder_override: Option<&str>,
 ) -> Result<IssueRun> {
     let pr_number = pr.number;
@@ -1036,12 +1043,10 @@ fn resume_inner(
         return Err(spar_err!("PR #{pr_number} is {}", pr.state.to_lowercase()));
     }
 
-    let subject = pr
-        .closing_issues_references
-        .first()
-        .map(|r| r.number)
+    let subject = requested
+        .map(|issue| issue.number)
+        .or_else(|| pr.local_closing_issue())
         .unwrap_or(pr_number);
-    let closing_url = pr.closing_issues_references.first().map(|r| &r.url);
 
     if let Some(holder) = holder_override {
         if !cfg.has_agent(holder) {
@@ -1127,45 +1132,25 @@ fn resume_inner(
         }
     }
 
-    // The issue the pull request closes, when it names one. A failure to read
-    // it costs the prompts their context and nothing else, so it is a warning.
-    let issue = (subject != pr_number)
-        .then(|| repo.read_issue(subject))
-        .transpose()
-        .unwrap_or_else(|e| {
-            logdim!("could not read issue #{subject} for context: {e}");
-            None
-        });
-    let (issue_body, issue_url) = match &issue {
-        Some(issue) => {
-            let text = issue_for_prompt(
-                issue,
-                cfg.loop_cfg.max_issue_chars,
-                cfg.loop_cfg.checkin_trust,
-            );
-            text.report(&format!("PR #{pr_number}"));
-            (text.text, issue.url.clone())
-        }
-        None => (String::new(), String::new()),
-    };
+    let linked = requested
+        .is_none()
+        .then(|| crate::review_only::linked_issue(repo, &pr))
+        .flatten();
+    let issue = requested.or(linked.as_ref());
 
     let ctx = LoopCtx {
         work_dir,
         branch,
         target,
         pr_number,
-        context: context_block(subject, &issue_url, &issue_body, &pr.body),
+        context: crate::review_only::context_with(cfg, &pr, issue),
         label: format!("PR #{pr_number}"),
         subject,
         title: pr.title.clone(),
         start_round,
         holder,
         release: Release::Pr(pr_number),
-        // A closing link can name another repository's issue, and the lookup
-        // above found this one's namesake, whose boxes are not this PR's.
         criteria: issue
-            .as_ref()
-            .filter(|issue| Some(&issue.url) == closing_url)
             .map(|issue| tracker::criteria(issue.body_text()))
             .unwrap_or_default(),
     };

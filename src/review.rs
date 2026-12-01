@@ -642,17 +642,24 @@ pub fn run_nth_issue(
     // A list too long to see the end of reads as no pull request here. The
     // worst of that is a second pull request beside one nobody could see,
     // where refusing would stop every new issue in a repository that busy.
+    //
+    // The issue is read again for a resume because `issue` predates triage,
+    // and the resumed review can merge against its checklist.
     match repo
         .try_open_pr_for_issue(item.issue, cfg.base_branch())
         .map(OpenPr::into_pr)
-    {
-        Ok(Some(existing)) => {
+        .and_then(|found| {
+            found
+                .map(|pr| repo.read_issue(item.issue).map(|fresh| (pr, fresh)))
+                .transpose()
+        }) {
+        Ok(Some((existing, fresh))) => {
             log!(
                 "#{}: {} is already open, continuing it instead of implementing again",
                 item.issue,
                 existing.url
             );
-            return resume_pr(agents, cfg, repo, existing.number, Some(issue), None);
+            return resume_pr(agents, cfg, repo, existing.number, Some(&fresh), None);
         }
         Ok(None) => {}
         Err(e) => {

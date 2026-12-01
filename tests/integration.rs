@@ -11106,6 +11106,33 @@ fn run_continues_a_linked_pull_request_past_a_full_pull_request_list() {
     assert!(!test.log("gh.log").contains("pr create"), "{said}");
 }
 
+/// #1100, linked to #42 but into `release`, is among the rows listed.
+#[cfg(unix)]
+#[test]
+fn run_continues_a_linked_pull_request_past_a_full_list_holding_one_into_another_base() {
+    let test = CodeFixture::new();
+    test.crowd_open_prs();
+    let path = test.fx.dir.join("open-prs.json");
+    let listed = std::fs::read_to_string(&path).unwrap().replacen(
+        r#"{"number":100,"url":"https://github.com/example/project/pull/100","title":"Other","baseRefName":"main","closingIssuesReferences":[]}"#,
+        r#"{"number":1100,"url":"https://github.com/example/project/pull/1100","title":"Backport","baseRefName":"release","closingIssuesReferences":[{"number":42,"url":"https://github.com/example/project/issues/42"}]}"#,
+        1,
+    );
+    std::fs::write(&path, listed).unwrap();
+
+    let (_, out, err) = test.run_issue(&[], "past-page-linked");
+
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains(
+            "#42: https://github.com/example/project/pull/600 is already open, continuing it \
+             instead of implementing again"
+        ),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("implement:"), "{said}");
+}
+
 #[cfg(unix)]
 #[test]
 fn run_implements_past_a_full_pull_request_list_once_the_issues_links_say_none() {

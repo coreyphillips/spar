@@ -5932,13 +5932,17 @@ impl Repo {
                  there is one."
             );
         }
-        if let Some(pr) = linked_pr_on_base(&listed, issue, base)? {
-            return Ok(OpenPr::Found(pr));
+        let on_base = linked_pr_on_base(&listed, issue, base);
+        // A listed pull request into another base must not hide one into
+        // `base` past the cut-off, so the issue is asked before refusing.
+        if listed.len() >= FETCH_CEILING && !matches!(on_base, Ok(Some(_))) {
+            if let found @ OpenPr::Found(_) =
+                self.closing_pr_for_issue(issue, base, &listed[0].url)?
+            {
+                return Ok(found);
+            }
         }
-        if listed.len() >= FETCH_CEILING {
-            return self.closing_pr_for_issue(issue, base, &listed[0].url);
-        }
-        Ok(OpenPr::None)
+        Ok(on_base?.map_or(OpenPr::None, OpenPr::Found))
     }
 
     /// `try_open_pr_for_issue`'s answer, asked of the issue rather than read

@@ -10805,8 +10805,35 @@ case "$1 $2" in
     ;;
   "pr list")
     case "${SPAR_CODE_MODE:-}:$*" in
-      "other-base:pr list --head issue-42 --state open --json number,url,title,baseRefName")
+      "other-base:pr list --head issue-42 --state open --json "*)
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Older export","baseRefName":"feat/old"}]'
+        exit 0
+        ;;
+      "unlinked-fork-"*":pr list --head issue-42 --"* \
+      | "unlinked-fork-"*":pr list --state open --limit "* \
+      | "linked-fork-"*":pr list --head issue-42 --state open --json "* \
+      | "linked-fork-"*":pr list --state open --limit "*)
+        # #71 is other/project:issue-42, linked to #42 only in linked-fork-*.
+        into=main
+        owner=other
+        links='[]'
+        case "${SPAR_CODE_MODE:-}" in
+          unlinked-fork-other-base) into=feat/old ;;
+          unlinked-fork-own-rest-refused) into=feat/old; owner=someone ;;
+          linked-fork-*) links='[{"number":42,"url":"https://github.com/example/project/issues/42"}]' ;;
+        esac
+        rows='{"number":71,"url":"https://github.com/example/project/pull/71","title":"Other work","baseRefName":"'"$into"'","isCrossRepository":true,"headRepositoryOwner":{"login":"'"$owner"'"},"closingIssuesReferences":'"$links"'}'
+        case "$*" in
+          *" --state all "*) rows= ;;
+          *" --base main "*)
+            if [ "$into" != main ]; then rows=; fi
+            # Listed after #71, the way a failed creation would leave it.
+            if [ -f "$SPAR_CODE_DIR/pr-created" ]; then
+              rows="$rows${rows:+,}"'{"number":43,"url":"https://github.com/example/project/pull/43","title":"Add CSV export","baseRefName":"main","isCrossRepository":false}'
+            fi
+            ;;
+        esac
+        printf '[%s]\n' "$rows"
         exit 0
         ;;
       "branch-lookup-failure:pr list --head issue-42 --state open --json "* \
@@ -10986,8 +11013,31 @@ case "$1 $2" in
     ;;
   "api repos/{owner}/{repo}/issues/42") printf '%s\n' 'issue' ;;
   "api --paginate") printf '%s\n' '[]' ;;
+  "api user")
+    case "${SPAR_CODE_MODE:-}" in
+      *-login-failure)
+        printf '%s\n' 'HTTP 401: Bad credentials' >&2
+        exit 1
+        ;;
+      unlinked-fork-own-rest-refused)
+        # gh prints an HTTP error's body to stdout.
+        printf '%s\n' '{"message":"Resource not accessible by integration","status":"403"}'
+        exit 1
+        ;;
+      unlinked-fork-*|linked-fork-*) printf '%s\n' someone ;;
+      *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+    esac
+    ;;
   "api repos/{owner}/{repo}"|"api graphql")
     case "${SPAR_CODE_MODE:-}:$*" in
+      "unlinked-fork-own-rest-refused:api graphql "*"viewer { login }"*)
+        printf '%s\n' someone
+        exit 0
+        ;;
+      *"-login-failure:api graphql "*"viewer { login }"*)
+        printf '%s\n' 'HTTP 401: Bad credentials' >&2
+        exit 1
+        ;;
       "declined:api graphql "*closedByPullRequestsReferences* \
       | "declined-crowded:api graphql "*closedByPullRequestsReferences* \
       | "past-page-unlinked:api graphql "*closedByPullRequestsReferences*)
@@ -11575,6 +11625,127 @@ fn run_ignores_a_pull_request_that_closes_another_repositorys_issue() {
     let calls = test.log("gh.log");
     assert!(calls.contains("pr create"), "{calls}");
     assert!(!calls.contains("pr view 70"), "{calls}");
+}
+
+/// #71 is `other/project:issue-42`, unrelated work that only shares the
+/// issue's branch name, open into `base` and not linked to #42.
+#[cfg(unix)]
+fn assert_unlinked_fork_pr_ignored(test: &CodeFixture, ok: bool, said: &str) {
+    assert!(ok, "{said}");
+    assert!(!said.contains("#71"), "{said}");
+    assert!(!said.contains("pull/71"), "{said}");
+    assert!(
+        said.contains("#42: PR https://github.com/example/project/pull/43"),
+        "{said}"
+    );
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    let calls = test.log("gh.log");
+    assert!(
+        calls.contains("pr create --base main --head issue-42 "),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("api user --hostname github.com --jq .login"),
+        "{calls}"
+    );
+    assert!(!calls.contains("pr view 71"), "{calls}");
+    assert!(!calls.contains("pr merge 71"), "{calls}");
+    assert!(!test.origin_issue_branch().is_empty(), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_implements_past_an_unlinked_fork_pull_request_from_the_issue_branch_name() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "unlinked-fork-on-base");
+
+    assert_unlinked_fork_pr_ignored(&test, ok, &format!("{out}{err}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_implements_past_an_unlinked_fork_pull_request_from_the_issue_branch_name_on_another_base() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "unlinked-fork-other-base");
+
+    assert_unlinked_fork_pr_ignored(&test, ok, &format!("{out}{err}"));
+}
+
+/// The same #71, linked to #42, is still the issue's pull request, and still
+/// refused on a base other than the run's.
+#[cfg(unix)]
+#[test]
+fn run_reports_a_linked_fork_pull_request_on_another_base() {
+    let test = CodeFixture::new();
+    git(
+        &test.fx.work,
+        &["push", "-q", "origin", "main:refs/heads/feat/old"],
+    );
+
+    let (ok, out, err) = test.run_issue(&["--base", "feat/old"], "linked-fork-other-base");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains(
+            "#42 already has pull request #71 open into `main`, not `feat/old`. Retarget it, \
+             close it, or run `spar resume 71`."
+        ),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
+}
+
+/// #71 is on the viewer's own fork. The REST lookup of the viewer fails with
+/// the error body on stdout, so GraphQL has to answer for #71 to count.
+#[cfg(unix)]
+#[test]
+fn run_finds_a_pull_request_from_your_own_fork_when_the_rest_login_lookup_fails() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "unlinked-fork-own-rest-refused");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains(
+            "#42 already has pull request #71 open from `issue-42` into `feat/old`, not `main`."
+        ),
+        "{said}"
+    );
+    assert!(!test.log("stages.log").contains("implement:"), "{said}");
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
+}
+
+/// Without a login, a link to #42 still finds the fork's #71. An unlinked #71
+/// could be the viewer's, so it still stops the run.
+#[cfg(unix)]
+#[test]
+fn a_failed_login_lookup_stops_the_run_only_for_an_unlinked_fork_pull_request() {
+    let linked = CodeFixture::new();
+    git(
+        &linked.fx.work,
+        &["push", "-q", "origin", "main:refs/heads/feat/old"],
+    );
+    let (ok, out, err) = linked.run_issue(&["--base", "feat/old"], "linked-fork-login-failure");
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains("#42 already has pull request #71 open into `main`, not `feat/old`."),
+        "{said}"
+    );
+    assert!(!linked.log("stages.log").contains("implement:"), "{said}");
+
+    let unlinked = CodeFixture::new();
+    let (ok, out, err) = unlinked.run_issue(&[], "unlinked-fork-login-failure");
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(said.contains("to tell whether the fork is yours"), "{said}");
+    assert!(!unlinked.log("stages.log").contains("implement:"), "{said}");
+    assert!(!unlinked.log("gh.log").contains("pr create"), "{said}");
 }
 
 /// An open pull request's `refs/pull/N/head` follows its branch, so it keeps

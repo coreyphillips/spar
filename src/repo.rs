@@ -1288,6 +1288,10 @@ fn reconcile_pr_creation(
     }
 }
 
+/// What a `gh pr list --head <branch>` lookup reads. `--head` matches the
+/// branch name on every fork, so the head's owner is asked too.
+const BRANCH_PR_FIELDS: &str = "number,url,title,baseRefName,isCrossRepository,headRepositoryOwner";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BasedPrRow {
@@ -1297,6 +1301,10 @@ struct BasedPrRow {
     #[serde(default)]
     title: String,
     base_ref_name: String,
+    #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
+    head_repository_owner: Option<crate::model::Author>,
 }
 
 impl BasedPrRow {
@@ -1307,6 +1315,38 @@ impl BasedPrRow {
             title: self.title.clone(),
         }
     }
+
+    /// Who owns the fork the branch is on, or `None` for a branch in this
+    /// repository. Empty when GitHub did not say.
+    fn fork_owner(&self) -> Option<&str> {
+        self.is_cross_repository.then(|| {
+            self.head_repository_owner
+                .as_ref()
+                .map_or("", |owner| owner.login.trim())
+        })
+    }
+
+    /// Whether the branch is the one published at `target`.
+    fn is_at(&self, target: &PushTarget) -> bool {
+        match (self.fork_owner(), target) {
+            (None, PushTarget::Origin) => true,
+            (Some(owner), PushTarget::Fork(fork)) => owned_by(owner, &fork.owner),
+            _ => false,
+        }
+    }
+
+    /// Whether spar could push to the branch: one in this repository, or one
+    /// on `viewer`'s own fork.
+    fn is_pushable_by(&self, viewer: Option<&str>) -> bool {
+        match self.fork_owner() {
+            None => true,
+            Some(owner) => viewer.is_some_and(|viewer| owned_by(owner, viewer)),
+        }
+    }
+}
+
+fn owned_by(owner: &str, login: &str) -> bool {
+    !owner.is_empty() && crate::comments::same_login(owner, login)
 }
 
 /// One row of `gh pr list --head <branch> --state all --json number,state`.
@@ -1351,19 +1391,28 @@ fn based_pr_rows(text: &str, branch: &str) -> Result<Vec<BasedPrRow>> {
         .map_err(|e| spar_err!("unexpected pull request list for branch {branch}: {e}"))
 }
 
-fn pr_for_base(text: &str, branch: &str, base: &str) -> Result<Option<PrRef>> {
+fn pr_for_base(text: &str, branch: &str, target: &PushTarget, base: &str) -> Result<Option<PrRef>> {
     Ok(based_pr_rows(text, branch)?
         .iter()
-        .find(|row| row.base_ref_name == base)
+        .find(|row| row.base_ref_name == base && row.is_at(target))
         .map(BasedPrRow::pr_ref))
 }
 
 /// The open pull request from `branch` into `base`, out of every open one from
-/// `branch`. One open into any other base is an error, because it shares the
-/// branch: rebuilding the branch would force push over it, and resuming it
-/// would merge into a base this run did not mean.
-fn issue_branch_pr(text: &str, issue: i64, branch: &str, base: &str) -> Result<Option<PrRef>> {
-    let rows = based_pr_rows(text, branch)?;
+/// `branch` that `ours` accepts. One open into any other base is an error,
+/// because it shares the branch: rebuilding the branch would force push over
+/// it, and resuming it would merge into a base this run did not mean.
+///
+/// `ours` passes over a pull request from somebody else's branch of the same
+/// name, which shares nothing with this one.
+fn issue_branch_pr(
+    rows: &[BasedPrRow],
+    issue: i64,
+    branch: &str,
+    base: &str,
+    ours: impl Fn(&BasedPrRow) -> bool,
+) -> Result<Option<PrRef>> {
+    let rows: Vec<&BasedPrRow> = rows.iter().filter(|row| ours(row)).collect();
     if let Some(row) = rows.iter().find(|row| row.base_ref_name == base) {
         return Ok(Some(row.pr_ref()));
     }
@@ -5696,34 +5745,44 @@ impl Repo {
         if let Some(login) = self.viewer.get() {
             return Ok(login);
         }
-        let rest = self.gh_try(&["api", "user", "--jq", ".login"]);
+        let login = self.login_on(None)?;
+        Ok(self.viewer.get_or_init(|| login))
+    }
+
+    /// The login `gh` is authenticated as on `host`, or on gh's default host
+    /// for `None`.
+    fn login_on(&self, host: Option<&str>) -> Result<String> {
+        let host = host.map_or(vec![], |host| vec!["--hostname", host]);
+        // Not `gh_try`: on an HTTP error gh prints the response body to stdout.
+        let rest = self
+            .gh(&[&["api", "user"], &host[..], &["--jq", ".login"]].concat())
+            .unwrap_or_default();
         let login = if !rest.trim().is_empty() {
             rest.trim().to_string()
         } else {
             // A token that cannot read /user can still answer for itself in
             // GraphQL, which is the case on some Enterprise installs.
-            self.gh(&[
-                "api",
-                "graphql",
+            let query = [
                 "-f",
                 "query={ viewer { login } }",
                 "--jq",
                 ".data.viewer.login",
-            ])
-            .map_err(|e| {
-                spar_err!(
-                    "could not find out who `gh` is authenticated as, so spar cannot tell its \
-                     own comments from anybody else's. {}\nRun `gh auth status`.",
-                    e.last_line()
-                )
-            })?
-            .trim()
-            .to_string()
+            ];
+            self.gh(&[&["api", "graphql"], &host[..], &query].concat())
+                .map_err(|e| {
+                    spar_err!(
+                        "could not find out who `gh` is authenticated as, so spar cannot tell its \
+                         own comments from anybody else's. {}\nRun `gh auth status`.",
+                        e.last_line()
+                    )
+                })?
+                .trim()
+                .to_string()
         };
         if login.is_empty() {
             bail!("`gh` reported an empty login. Run `gh auth status`.");
         }
-        Ok(self.viewer.get_or_init(|| login))
+        Ok(login)
     }
 
     /// One issue as it stands, open or closed.
@@ -5819,13 +5878,19 @@ impl Repo {
     }
 
     /// The open pull request from `branch` into `base`, once the run has
-    /// published the branch. One open into another base is an error naming
-    /// it, since reviewing it would end in a merge into that base.
+    /// published the branch at `target`. One open into another base is an
+    /// error naming it, since reviewing it would end in a merge into that base.
     ///
     /// A failed lookup is `None`. The caller then runs `create_pr`, which
     /// opens into `base` and confirms by `base`, so a pull request this missed
     /// still cannot send the run to another base.
-    pub fn published_pr(&self, issue: i64, branch: &str, base: &str) -> Result<Option<PrRef>> {
+    pub fn published_pr(
+        &self,
+        issue: i64,
+        branch: &str,
+        target: &PushTarget,
+        base: &str,
+    ) -> Result<Option<PrRef>> {
         let Ok(text) = self.gh(&[
             "pr",
             "list",
@@ -5834,16 +5899,24 @@ impl Repo {
             "--state",
             "open",
             "--json",
-            "number,url,title,baseRefName",
+            BRANCH_PR_FIELDS,
         ]) else {
             return Ok(None);
         };
-        issue_branch_pr(&text, issue, branch, base)
+        issue_branch_pr(&based_pr_rows(&text, branch)?, issue, branch, base, |row| {
+            row.is_at(target)
+        })
     }
 
-    /// The open pull request for a branch, preserving a failed lookup as an
-    /// error when the caller is deciding whether a write already landed.
-    pub fn try_pr_for_branch(&self, branch: &str, base: &str) -> Result<Option<PrRef>> {
+    /// The open pull request from `branch` at `target` into `base`, preserving
+    /// a failed lookup as an error when the caller is deciding whether a write
+    /// already landed.
+    fn try_pr_for_branch(
+        &self,
+        branch: &str,
+        target: &PushTarget,
+        base: &str,
+    ) -> Result<Option<PrRef>> {
         let text = self.gh(&[
             "pr",
             "list",
@@ -5854,9 +5927,9 @@ impl Repo {
             "--state",
             "open",
             "--json",
-            "number,url,title,baseRefName",
+            BRANCH_PR_FIELDS,
         ])?;
-        pr_for_base(&text, branch, base)
+        pr_for_base(&text, branch, target, base)
     }
 
     /// Every pull request opened from this branch, merged and closed ones
@@ -5907,9 +5980,12 @@ impl Repo {
 
     /// An open pull request that would close this issue, whoever opened it.
     ///
-    /// spar's own branch naming is checked first because it is exact and cheap.
-    /// Falling back to GitHub's own issue linkage is what lets spar pick up a
-    /// pull request a person started on a branch named anything at all.
+    /// spar's own branch naming is checked first because it is cheap, and it
+    /// is the only link on a base other than the default. It counts only on a
+    /// branch spar could push to: anybody's fork can use the name for
+    /// unrelated work. Falling back to GitHub's own issue linkage is what lets
+    /// spar pick up a pull request a person started on a branch named
+    /// anything at all, in any repository.
     ///
     /// A failed lookup against a reachable repository is an error because
     /// reporting absence could make spar open a duplicate pull request.
@@ -5924,6 +6000,7 @@ impl Repo {
     pub fn try_open_pr_for_issue(&self, issue: i64, base: &str) -> Result<OpenPr> {
         let branch = self.branch_for_issue(issue);
         // Not `pr_for_branch`, which reads a failed lookup as no pull request.
+        let mut owner_unknown = None;
         let unanswered = match self.gh(&[
             "pr",
             "list",
@@ -5932,12 +6009,16 @@ impl Repo {
             "--state",
             "open",
             "--json",
-            "number,url,title,baseRefName",
+            BRANCH_PR_FIELDS,
         ]) {
-            Ok(text) => match issue_branch_pr(&text, issue, &branch, base)? {
-                Some(pr) => return Ok(OpenPr::Found(pr)),
-                None => None,
-            },
+            Ok(text) => {
+                let (pr, unknown) = self.pushable_issue_branch_pr(&text, issue, &branch, base)?;
+                if let Some(pr) = pr {
+                    return Ok(OpenPr::Found(pr));
+                }
+                owner_unknown = unknown;
+                None
+            }
             Err(e) => {
                 self.unanswered_pr_lookup(issue, e.clone(), refused_pr_lookup)?;
                 Some(e)
@@ -5945,7 +6026,7 @@ impl Repo {
         };
         let Some(listed) = self.open_linked_rows(issue, unanswered.as_ref(), refused_pr_lookup)?
         else {
-            return Ok(OpenPr::Unavailable);
+            return owner_unknown.map_or(Ok(OpenPr::Unavailable), Err);
         };
         let default = self.default_branch(base);
         if !base.eq_ignore_ascii_case(&default) {
@@ -5959,7 +6040,43 @@ impl Repo {
                  there is one."
             );
         }
-        self.linked_on_base(issue, base, &listed, refused_pr_lookup)
+        let linked = self.linked_on_base(issue, base, &listed, refused_pr_lookup)?;
+        match owner_unknown {
+            Some(e) if !matches!(linked, OpenPr::Found(_)) => Err(e),
+            _ => Ok(linked),
+        }
+    }
+
+    /// `issue_branch_pr` among the pull requests from a branch spar could
+    /// push to, before it knows which of those it will.
+    ///
+    /// When the viewer cannot be found, only this repository's branch counts,
+    /// and the error comes back beside the answer. It stands only if nothing
+    /// else finds the pull request, since a fork row could be the viewer's.
+    fn pushable_issue_branch_pr(
+        &self,
+        text: &str,
+        issue: i64,
+        branch: &str,
+        base: &str,
+    ) -> Result<(Option<PrRef>, Option<crate::error::SparError>)> {
+        let rows = based_pr_rows(text, branch)?;
+        // On the pull request's host: `gh pr list` asks the remote's, but
+        // `gh api` asks gh's default host, which can be another account.
+        let login = rows
+            .iter()
+            .find(|row| row.fork_owner().is_some())
+            .map(|row| self.login_on(host_of(&row.url)));
+        let viewer = login.as_ref().and_then(|login| login.as_deref().ok());
+        let pr = issue_branch_pr(&rows, issue, branch, base, |row| row.is_pushable_by(viewer))?;
+        let owner_unknown = matches!(login, Some(Err(_))).then(|| {
+            spar_err!(
+                "could not check whether a pull request already exists for #{issue}: one is \
+                 open from `{branch}` on a fork, and spar could not find out who `gh` is \
+                 authenticated as to tell whether the fork is yours. Run `gh auth status`."
+            )
+        });
+        Ok((pr, owner_unknown))
     }
 
     /// The open pull request into `base` that GitHub links to close `issue`,
@@ -6281,8 +6398,9 @@ impl Repo {
 
     /// Open a pull request from `branch`, published at `target`.
     ///
-    /// The lookup that confirms it landed goes by branch name alone, which
-    /// `gh pr list --head` matches on a fork's pull request too.
+    /// The lookup that confirms it landed asks `gh pr list --head`, which
+    /// matches the branch name on every fork, so only a row whose head is at
+    /// `target` confirms it.
     pub fn create_pr(
         &self,
         cwd: &Path,
@@ -6302,7 +6420,7 @@ impl Repo {
             argv.push("--draft");
         }
         let created = self.gh_at(Some(cwd), &argv);
-        let found = self.try_pr_for_branch(branch, base);
+        let found = self.try_pr_for_branch(branch, target, base);
         self.record_write(reconcile_pr_creation(branch, created, found))
     }
 
@@ -12227,17 +12345,58 @@ mod tests {
     #[test]
     fn a_pull_request_against_the_wrong_base_does_not_reconcile_creation() {
         let text = r#"[{"number":7,"url":"https://example.test/pull/7","title":"part one","baseRefName":"main"}]"#;
-        assert!(pr_for_base(text, "split-34-2", "split-34-1")
+        let origin = PushTarget::Origin;
+        assert!(pr_for_base(text, "split-34-2", &origin, "split-34-1")
             .unwrap()
             .is_none());
-        let found = pr_for_base(text, "split-34-2", "main").unwrap().unwrap();
+        let found = pr_for_base(text, "split-34-2", &origin, "main")
+            .unwrap()
+            .unwrap();
         assert_eq!(7, found.number);
+    }
+
+    fn someones_fork() -> PushTarget {
+        PushTarget::Fork(Fork {
+            owner: "someone".into(),
+            full_name: "someone/project".into(),
+            url: "git@github.com:someone/project.git".into(),
+        })
+    }
+
+    /// Another fork's pull request from the same branch name is listed first,
+    /// the way it is when the creation it would stand in for failed.
+    #[test]
+    fn only_a_pull_request_from_the_pushed_branch_reconciles_creation() {
+        let text = r#"[{"number":71,"url":"u71","title":"t","baseRefName":"main",
+                        "isCrossRepository":true,"headRepositoryOwner":{"login":"other"}},
+                       {"number":43,"url":"u43","title":"t","baseRefName":"main",
+                        "isCrossRepository":false}]"#;
+        let found = pr_for_base(text, "issue-42", &PushTarget::Origin, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(43, found.number);
+        assert!(pr_for_base(text, "issue-42", &someones_fork(), "main")
+            .unwrap()
+            .is_none());
+
+        let own = r#"[{"number":71,"url":"u71","title":"t","baseRefName":"main",
+                       "isCrossRepository":true,"headRepositoryOwner":{"login":"other"}},
+                      {"number":44,"url":"u44","title":"t","baseRefName":"main",
+                       "isCrossRepository":true,"headRepositoryOwner":{"login":"Someone"}}]"#;
+        let found = pr_for_base(own, "issue-42", &someones_fork(), "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(44, found.number);
     }
 
     #[test]
     fn an_issue_branch_pr_on_another_base_is_refused_by_name() {
-        let other = r#"[{"number":70,"url":"https://example.test/pull/70","title":"t","baseRefName":"feat/old"}]"#;
-        let error = issue_branch_pr(other, 43, "issue-43", "main").unwrap_err();
+        let rows = |text| based_pr_rows(text, "issue-43").unwrap();
+        let any = |_: &BasedPrRow| true;
+        let other = rows(
+            r#"[{"number":70,"url":"https://example.test/pull/70","title":"t","baseRefName":"feat/old"}]"#,
+        );
+        let error = issue_branch_pr(&other, 43, "issue-43", "main", any).unwrap_err();
         assert_eq!(
             "#43 already has pull request #70 open from `issue-43` into `feat/old`, not `main`. \
              Retarget it, close it, or run `spar resume 70`.",
@@ -12246,17 +12405,70 @@ mod tests {
 
         // One on the run's base is the one to continue, wherever else the
         // branch is also open.
-        let both = r#"[{"number":70,"url":"u70","title":"t","baseRefName":"feat/old"},
-                       {"number":71,"url":"u71","title":"t","baseRefName":"main"}]"#;
-        let found = issue_branch_pr(both, 43, "issue-43", "main")
+        let both = rows(
+            r#"[{"number":70,"url":"u70","title":"t","baseRefName":"feat/old"},
+                {"number":71,"url":"u71","title":"t","baseRefName":"main"}]"#,
+        );
+        let found = issue_branch_pr(&both, 43, "issue-43", "main", any)
             .unwrap()
             .unwrap();
         assert_eq!(71, found.number);
 
-        assert!(issue_branch_pr("[]", 43, "issue-43", "main")
+        assert!(issue_branch_pr(&rows("[]"), 43, "issue-43", "main", any)
             .unwrap()
             .is_none());
-        assert!(issue_branch_pr("gh: HTTP 502", 43, "issue-43", "main").is_err());
+        assert!(based_pr_rows("gh: HTTP 502", "issue-43").is_err());
+    }
+
+    /// `other/project:issue-42` is unrelated work that happens to use the
+    /// issue's branch name, on the run's base and on another.
+    #[test]
+    fn a_same_named_branch_on_somebody_elses_fork_is_not_the_issues() {
+        let fork_pr = |base: &str| {
+            based_pr_rows(
+                &format!(
+                    r#"[{{"number":71,"url":"u71","title":"t","baseRefName":"{base}",
+                          "isCrossRepository":true,"headRepositoryOwner":{{"login":"other"}}}}]"#
+                ),
+                "issue-42",
+            )
+            .unwrap()
+        };
+        for base in ["main", "feat/old"] {
+            let rows = fork_pr(base);
+            for viewer in [Some("someone"), None] {
+                assert!(issue_branch_pr(&rows, 42, "issue-42", "main", |row| row
+                    .is_pushable_by(viewer))
+                .unwrap()
+                .is_none());
+            }
+            for target in [PushTarget::Origin, someones_fork()] {
+                assert!(
+                    issue_branch_pr(&rows, 42, "issue-42", "main", |row| row.is_at(&target))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+
+        // The viewer's own fork is still a branch spar could push to.
+        let own = fork_pr("feat/old");
+        let error = issue_branch_pr(&own, 42, "issue-42", "main", |row| {
+            row.is_pushable_by(Some("Other"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("pull request #71"), "{error}");
+
+        // A fork row GitHub named no owner for is nobody's.
+        let unnamed = based_pr_rows(
+            r#"[{"number":71,"url":"u71","title":"t","baseRefName":"main",
+                 "isCrossRepository":true}]"#,
+            "issue-42",
+        )
+        .unwrap();
+        assert!(!unnamed[0].is_pushable_by(Some("")));
+        assert!(!unnamed[0].is_at(&someones_fork()));
+        assert!(!unnamed[0].is_at(&PushTarget::Origin));
     }
 
     #[test]

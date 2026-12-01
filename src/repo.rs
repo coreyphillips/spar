@@ -234,16 +234,7 @@ impl PushTarget {
     fn heads(&self, head: &PrHead) -> bool {
         match self {
             PushTarget::Origin => !head.is_cross_repository,
-            PushTarget::Fork(fork) => {
-                let (Some(owner), Some(repo)) =
-                    (&head.head_repository_owner, &head.head_repository)
-                else {
-                    return false;
-                };
-                head.is_cross_repository
-                    && format!("{}/{}", owner.login.trim(), repo.name.trim())
-                        .eq_ignore_ascii_case(&fork.full_name)
-            }
+            PushTarget::Fork(fork) => head.is_cross_repository && head.is_in(&fork.full_name),
         }
     }
 }
@@ -262,6 +253,16 @@ struct PrHead {
     head_repository_owner: Option<crate::model::Author>,
     #[serde(default)]
     head_repository: Option<crate::model::HeadRepository>,
+}
+
+impl PrHead {
+    /// Whether the head branch is in the repository named `owner/name`.
+    fn is_in(&self, full_name: &str) -> bool {
+        let (Some(owner), Some(repo)) = (&self.head_repository_owner, &self.head_repository) else {
+            return false;
+        };
+        format!("{}/{}", owner.login.trim(), repo.name.trim()).eq_ignore_ascii_case(full_name)
+    }
 }
 
 /// A throwaway checkout of HEAD for calls that are only allowed to read.
@@ -1168,21 +1169,7 @@ fn push_error(
 /// that is not a URL or an scp-style address with an `owner/repo` path.
 fn fork_url(origin_url: &str, full_name: &str) -> Option<String> {
     let origin = origin_url.trim();
-    let path_start = match origin.find("://") {
-        Some(scheme) => {
-            let host = scheme + 3;
-            host + origin[host..].find('/')? + 1
-        }
-        None => {
-            // scp-style is `[user@]host:path`, and git reads a colon after a
-            // slash as part of a local path instead.
-            let colon = origin.find(':')?;
-            if origin[..colon].contains('/') {
-                return None;
-            }
-            colon + 1
-        }
-    };
+    let path_start = url_path_start(origin)?;
     let path = origin[path_start..].trim_end_matches('/');
     let (path, suffix) = match path.strip_suffix(".git") {
         Some(bare) => (bare, ".git"),
@@ -1202,6 +1189,37 @@ fn fork_url(origin_url: &str, full_name: &str) -> Option<String> {
         "{}{prefix}{full_name}{suffix}",
         &origin[..path_start]
     ))
+}
+
+/// Where the path starts in a URL or an scp-style address, or None for
+/// anything else, such as a local path.
+fn url_path_start(url: &str) -> Option<usize> {
+    match url.find("://") {
+        Some(scheme) => {
+            let host = scheme + 3;
+            Some(host + url[host..].find('/')? + 1)
+        }
+        None => {
+            // scp-style is `[user@]host:path`, and git reads a colon after a
+            // slash as part of a local path instead.
+            let colon = url.find(':')?;
+            if url[..colon].contains('/') {
+                return None;
+            }
+            Some(colon + 1)
+        }
+    }
+}
+
+/// The `owner/name` at the end of a remote's URL, read as `fork_url` reads it.
+fn url_full_name(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = url[url_path_start(url)?..].trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut segments = path.rsplit('/');
+    let name = segments.next().filter(|s| !s.is_empty())?;
+    let owner = segments.next().filter(|s| !s.is_empty())?;
+    Some(format!("{owner}/{name}"))
 }
 
 /// A fork from what GitHub said about it, reached the way origin is.
@@ -1354,6 +1372,16 @@ struct BranchPr {
     state: String,
     #[serde(flatten)]
     head: PrHead,
+}
+
+/// The first open pull request from origin's branch, given origin's
+/// `owner/name` when its URL says. gh lists the default repository's pull
+/// requests, and when origin is a fork of it, origin's own are
+/// cross-repository there.
+fn open_from_origin<'a>(open: &'a [BranchPr], origin: Option<&str>) -> Option<&'a BranchPr> {
+    open.iter().find(|pr| {
+        PushTarget::Origin.heads(&pr.head) || origin.is_some_and(|name| pr.head.is_in(name))
+    })
 }
 
 impl BranchPr {
@@ -2548,20 +2576,28 @@ impl Repo {
     fn refuse_open_pr(&self, branch: &str, base: &str, ahead: usize) -> Result<()> {
         let shown = format!("origin/{branch}");
         let fields = format!("number,{PR_HEAD_FIELDS}");
+        let limit = FETCH_CEILING.to_string();
         let listed = self.gh(&[
-            "pr", "list", "--head", branch, "--state", "open", "--json", &fields,
+            "pr", "list", "--head", branch, "--state", "open", "--json", &fields, "--limit", &limit,
         ]);
         let Some(text) = self.pr_lookup(listed, &shown)? else {
             return Ok(());
         };
         let open = serde_json::from_str::<Vec<BranchPr>>(text.trim())
             .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
-        let from_origin = open.iter().find(|pr| PushTarget::Origin.heads(&pr.head));
-        if let Some(n) = from_origin.map(|pr| pr.number) {
+        let origin = url_full_name(&self.origin_push_url());
+        if let Some(n) = open_from_origin(&open, origin.as_deref()).map(|pr| pr.number) {
             bail!(
                 "origin/{branch} already has {ahead} commit(s) that are not on {base}, and pull \
                  request #{n} is open from it. Rebuilding the branch would force push over that \
                  pull request.\nRun `spar resume {n}` to continue it, or close it first."
+            );
+        }
+        if open.len() >= FETCH_CEILING {
+            bail!(
+                "could not check whether a pull request is open from {shown}: GitHub stopped after \
+                 listing {FETCH_CEILING} open from branches of that name on forks. Refusing to \
+                 force push over one that may be."
             );
         }
         Ok(())
@@ -12237,6 +12273,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_pull_request_from_origin_is_found_when_origin_is_a_fork_of_the_listed_repository() {
+        let listed = r#"[
+            {"number":71,"isCrossRepository":true,
+             "headRepositoryOwner":{"login":"other"},"headRepository":{"name":"project"}},
+            {"number":72,"isCrossRepository":true,
+             "headRepositoryOwner":{"login":"Someone"},"headRepository":{"name":"project"}}
+        ]"#;
+        let open = serde_json::from_str::<Vec<BranchPr>>(listed).unwrap();
+        let origin = url_full_name("git@github-work:someone/project.git\n");
+        assert_eq!(Some("someone/project"), origin.as_deref());
+        let found = open_from_origin(&open, origin.as_deref()).map(|pr| pr.number);
+        assert_eq!(Some(72), found);
+        assert!(open_from_origin(&open, Some("example/project")).is_none());
+        assert!(open_from_origin(&open, None).is_none());
+
+        let same_repo = serde_json::from_str::<Vec<BranchPr>>(r#"[{"number":70}]"#).unwrap();
+        let found = open_from_origin(&same_repo, None).map(|pr| pr.number);
+        assert_eq!(Some(70), found);
+
+        for (url, want) in [
+            (
+                "https://github.com/someone/project/",
+                Some("someone/project"),
+            ),
+            (
+                "ssh://git@ssh.github.com:443/someone/project.git",
+                Some("someone/project"),
+            ),
+            ("/srv/git/project.git", None),
+            ("https://github.com/project", None),
+        ] {
+            assert_eq!(want, url_full_name(url).as_deref(), "{url}");
+        }
     }
 
     #[test]

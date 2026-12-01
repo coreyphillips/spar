@@ -10624,6 +10624,10 @@ case "$1 $2" in
         printf '%s\n' '[{"number":71}]'
         exit 0
         ;;
+      "forks-fill-page:pr list --head issue-42 --state open --json number,isCrossRepository,"*)
+        cat "$SPAR_CODE_DIR/head-prs.json"
+        exit 0
+        ;;
       "fork-opened-during-implementation:pr list --head issue-42 --state all --json "* \
       | "fork-unresolved-ref:pr list --head issue-42 --state all --json "* \
       | "fork-opened-during-retry:pr list --head issue-42 --state all --json "*)
@@ -11408,6 +11412,38 @@ fn a_pull_request_from_a_same_named_branch_on_another_fork_does_not_stop_publish
         "{said}"
     );
     assert_ne!(before, test.origin_issue_branch(), "{said}");
+}
+
+/// A full page of open pull requests from `issue-42` on other forks, so one
+/// from origin's `issue-42` could be past its end.
+#[cfg(unix)]
+#[test]
+fn a_full_page_of_same_named_branches_on_other_forks_is_not_published_over() {
+    let test = CodeFixture::new();
+    let before = test.publish_issue_branch();
+    let rows: Vec<String> = (100..600)
+        .map(|n| {
+            format!(
+                r#"{{"number":{n},"isCrossRepository":true,"headRepositoryOwner":{{"login":"other{n}"}},"headRepository":{{"name":"project"}}}}"#
+            )
+        })
+        .collect();
+    std::fs::write(
+        test.fx.dir.join("head-prs.json"),
+        format!("[{}]", rows.join(",")),
+    )
+    .unwrap();
+
+    let (ok, out, err) = test.run_issue(&[], "forks-fill-page");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains("could not check whether a pull request is open from origin/issue-42"),
+        "{said}"
+    );
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
+    assert_eq!(before, test.origin_issue_branch(), "{said}");
 }
 
 /// #71 reopens during implementation, older than every closed pull request

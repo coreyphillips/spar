@@ -10483,6 +10483,20 @@ case "$1 $2" in
   "pr view")
     case "$*" in
       *headRefOid*) printf '{"headRefOid":"%s"}\n' "$(git rev-parse origin/issue-42)" ;;
+      *"--json baseRefName")
+        if [ "${SPAR_CODE_MODE:-}" = base-unreadable ]; then
+          printf '%s\n' 'HTTP 502: Bad Gateway' >&2
+          exit 1
+        fi
+        if [ -f "$SPAR_CODE_DIR/pr-retargeted" ]; then
+          printf '%s\n' '{"baseRefName":"feat/old"}'
+        else
+          printf '%s\n' '{"baseRefName":"main"}'
+        fi
+        if [ "${SPAR_CODE_MODE:-}" = retarget-before-merge ]; then
+          touch "$SPAR_CODE_DIR/pr-retargeted"
+        fi
+        ;;
       *state*)
         if [ -f "$SPAR_CODE_DIR/pr-merged" ]; then
           printf '%s\n' '{"state":"MERGED"}'
@@ -10597,6 +10611,9 @@ case "$*" in
     ;;
   *"Review the changes on this branch"*)
     printf '%s\n' "review:$1" >> "$SPAR_CODE_DIR/stages.log"
+    if [ "${SPAR_CODE_MODE:-}" = retarget-during-review ]; then
+      touch "$SPAR_CODE_DIR/pr-retargeted"
+    fi
     if [ -n "${SPAR_CODE_RULING:-}" ]; then
       printf '{"verdict":"approve","next_action":"merge","summary":"Export works","findings":[],"criteria":[{"number":1,"status":"%s","reason":"Checked the header row"}]}\n' "$SPAR_CODE_RULING"
     else
@@ -11146,6 +11163,71 @@ fn a_pull_request_into_another_base_found_after_publishing_is_not_reviewed_or_me
     let calls = test.log("gh.log");
     assert!(!calls.contains("pr create"), "{calls}");
     assert!(!calls.contains("pr merge"), "{calls}");
+}
+
+/// The review approves #43 after it moved from `main` to `feat/old`, its head
+/// commit unchanged.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_retargeted_during_review_is_not_merged() {
+    let test = CodeFixture::new();
+    test.set_loop("auto_merge = true\n");
+
+    let (ok, out, err) = test.run_issue(&["--max-rounds", "1"], "retarget-during-review");
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    assert!(test.log("stages.log").contains("review:"), "{said}");
+    assert!(
+        said.contains("PR #43 targets `feat/old`, not `main`, the base it was reviewed against."),
+        "{said}"
+    );
+    let calls = test.log("gh.log");
+    assert!(calls.contains("pr view 43 --json baseRefName"), "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+}
+
+/// #43 still targets `main` when the approval is decided and has moved by the
+/// time the merge would be requested.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_retargeted_after_approval_is_not_merged() {
+    let test = CodeFixture::new();
+    test.set_loop("auto_merge = true\n");
+
+    let (ok, out, err) = test.run_issue(&["--max-rounds", "1"], "retarget-before-merge");
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("PR #43 targets `feat/old`, not `main`, the base it was reviewed against."),
+        "{said}"
+    );
+    let calls = test.log("gh.log");
+    assert_eq!(
+        2,
+        calls.matches("pr view 43 --json baseRefName").count(),
+        "{calls}"
+    );
+    assert!(!calls.contains("pr merge"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pull_request_whose_base_cannot_be_read_is_not_merged() {
+    let test = CodeFixture::new();
+    test.set_loop("auto_merge = true\n");
+
+    let (ok, out, err) = test.run_issue(&["--max-rounds", "1"], "base-unreadable");
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("could not confirm PR #43 still targets `main`"),
+        "{said}"
+    );
+    assert!(said.contains("HTTP 502: Bad Gateway"), "{said}");
+    assert!(!test.log("gh.log").contains("pr merge"), "{said}");
 }
 
 /// Origin refuses pushes, so the branch would go to the fork, where closed

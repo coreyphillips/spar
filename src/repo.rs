@@ -227,6 +227,41 @@ impl PushTarget {
             PushTarget::Fork(fork) => format!("{branch} on the fork {}", fork.full_name),
         }
     }
+
+    /// Whether a pull request with this head is from the branch published
+    /// here, so that pushing the branch moves it. `gh pr list --head` matches
+    /// the branch name on every fork.
+    fn heads(&self, head: &PrHead) -> bool {
+        match self {
+            PushTarget::Origin => !head.is_cross_repository,
+            PushTarget::Fork(fork) => {
+                let (Some(owner), Some(repo)) =
+                    (&head.head_repository_owner, &head.head_repository)
+                else {
+                    return false;
+                };
+                head.is_cross_repository
+                    && format!("{}/{}", owner.login.trim(), repo.name.trim())
+                        .eq_ignore_ascii_case(&fork.full_name)
+            }
+        }
+    }
+}
+
+/// What `gh pr list` needs to be asked for to fill a `PrHead`.
+const PR_HEAD_FIELDS: &str = "isCrossRepository,headRepositoryOwner,headRepository";
+
+/// Which repository a listed pull request's head branch is in.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PrHead {
+    /// Missing reads as false, which `PushTarget::heads` takes for origin's.
+    #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
+    head_repository_owner: Option<crate::model::Author>,
+    #[serde(default)]
+    head_repository: Option<crate::model::HeadRepository>,
 }
 
 /// A throwaway checkout of HEAD for calls that are only allowed to read.
@@ -1297,6 +1332,8 @@ struct BasedPrRow {
     #[serde(default)]
     title: String,
     base_ref_name: String,
+    #[serde(flatten)]
+    head: PrHead,
 }
 
 impl BasedPrRow {
@@ -1315,6 +1352,8 @@ struct BranchPr {
     number: i64,
     #[serde(default)]
     state: String,
+    #[serde(flatten)]
+    head: PrHead,
 }
 
 impl BranchPr {
@@ -1346,13 +1385,19 @@ impl OpenPr {
     }
 }
 
-fn based_pr_rows(text: &str, branch: &str) -> Result<Vec<BasedPrRow>> {
-    serde_json::from_str::<Vec<BasedPrRow>>(text.trim())
-        .map_err(|e| spar_err!("unexpected pull request list for branch {branch}: {e}"))
+/// The listed pull requests from `branch` on `from`, or from a branch of that
+/// name anywhere when `from` is `None`.
+fn based_pr_rows(text: &str, branch: &str, from: Option<&PushTarget>) -> Result<Vec<BasedPrRow>> {
+    let mut rows = serde_json::from_str::<Vec<BasedPrRow>>(text.trim())
+        .map_err(|e| spar_err!("unexpected pull request list for branch {branch}: {e}"))?;
+    if let Some(target) = from {
+        rows.retain(|row| target.heads(&row.head));
+    }
+    Ok(rows)
 }
 
-fn pr_for_base(text: &str, branch: &str, base: &str) -> Result<Option<PrRef>> {
-    Ok(based_pr_rows(text, branch)?
+fn pr_for_base(text: &str, branch: &str, from: &PushTarget, base: &str) -> Result<Option<PrRef>> {
+    Ok(based_pr_rows(text, branch, Some(from))?
         .iter()
         .find(|row| row.base_ref_name == base)
         .map(BasedPrRow::pr_ref))
@@ -1362,8 +1407,14 @@ fn pr_for_base(text: &str, branch: &str, base: &str) -> Result<Option<PrRef>> {
 /// `branch`. One open into any other base is an error, because it shares the
 /// branch: rebuilding the branch would force push over it, and resuming it
 /// would merge into a base this run did not mean.
-fn issue_branch_pr(text: &str, issue: i64, branch: &str, base: &str) -> Result<Option<PrRef>> {
-    let rows = based_pr_rows(text, branch)?;
+fn issue_branch_pr(
+    text: &str,
+    issue: i64,
+    branch: &str,
+    from: Option<&PushTarget>,
+    base: &str,
+) -> Result<Option<PrRef>> {
+    let rows = based_pr_rows(text, branch, from)?;
     if let Some(row) = rows.iter().find(|row| row.base_ref_name == base) {
         return Ok(Some(row.pr_ref()));
     }
@@ -2487,7 +2538,8 @@ impl Repo {
         Ok(Some(tip))
     }
 
-    /// Refused if a pull request is open from `origin/<branch>`.
+    /// Refused if a pull request is open from `origin/<branch>`. One from a
+    /// branch of that name on a fork is not: the push does not move it.
     ///
     /// Asked with `--state open` because `--state all` returns only the newest
     /// pull requests, and enough closed ones push an older open one out.
@@ -2495,15 +2547,17 @@ impl Repo {
     /// an open one.
     fn refuse_open_pr(&self, branch: &str, base: &str, ahead: usize) -> Result<()> {
         let shown = format!("origin/{branch}");
+        let fields = format!("number,{PR_HEAD_FIELDS}");
         let listed = self.gh(&[
-            "pr", "list", "--head", branch, "--state", "open", "--json", "number",
+            "pr", "list", "--head", branch, "--state", "open", "--json", &fields,
         ]);
         let Some(text) = self.pr_lookup(listed, &shown)? else {
             return Ok(());
         };
         let open = serde_json::from_str::<Vec<BranchPr>>(text.trim())
             .map_err(|e| spar_err!("could not read pull requests for {branch}: {e}"))?;
-        if let Some(n) = open.first().map(|pr| pr.number) {
+        let from_origin = open.iter().find(|pr| PushTarget::Origin.heads(&pr.head));
+        if let Some(n) = from_origin.map(|pr| pr.number) {
             bail!(
                 "origin/{branch} already has {ahead} commit(s) that are not on {base}, and pull \
                  request #{n} is open from it. Rebuilding the branch would force push over that \
@@ -5770,45 +5824,44 @@ impl Repo {
         self.open_numbers("pr", limit, min_number)
     }
 
-    /// The open pull request from `branch` into `base`, once the run has
-    /// published the branch. One open into another base is an error naming
-    /// it, since reviewing it would end in a merge into that base.
+    /// The open pull request from `branch` on `target` into `base`, once the
+    /// run has published the branch there. One open into another base is an
+    /// error naming it, since reviewing it would end in a merge into that base.
+    /// One from a branch of that name on another fork is not this run's.
     ///
     /// A failed lookup is `None`. The caller then runs `create_pr`, which
     /// opens into `base` and confirms by `base`, so a pull request this missed
     /// still cannot send the run to another base.
-    pub fn published_pr(&self, issue: i64, branch: &str, base: &str) -> Result<Option<PrRef>> {
+    pub fn published_pr(
+        &self,
+        issue: i64,
+        branch: &str,
+        target: &PushTarget,
+        base: &str,
+    ) -> Result<Option<PrRef>> {
+        let fields = format!("number,url,title,baseRefName,{PR_HEAD_FIELDS}");
         let Ok(text) = self.gh(&[
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            "open",
-            "--json",
-            "number,url,title,baseRefName",
+            "pr", "list", "--head", branch, "--state", "open", "--json", &fields,
         ]) else {
             return Ok(None);
         };
-        issue_branch_pr(&text, issue, branch, base)
+        issue_branch_pr(&text, issue, branch, Some(target), base)
     }
 
-    /// The open pull request for a branch, preserving a failed lookup as an
-    /// error when the caller is deciding whether a write already landed.
-    pub fn try_pr_for_branch(&self, branch: &str, base: &str) -> Result<Option<PrRef>> {
+    /// The open pull request from `branch` on `target`, preserving a failed
+    /// lookup as an error when the caller is deciding whether a write already
+    /// landed.
+    fn try_pr_for_branch(
+        &self,
+        branch: &str,
+        target: &PushTarget,
+        base: &str,
+    ) -> Result<Option<PrRef>> {
+        let fields = format!("number,url,title,baseRefName,{PR_HEAD_FIELDS}");
         let text = self.gh(&[
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--base",
-            base,
-            "--state",
-            "open",
-            "--json",
-            "number,url,title,baseRefName",
+            "pr", "list", "--head", branch, "--base", base, "--state", "open", "--json", &fields,
         ])?;
-        pr_for_base(&text, branch, base)
+        pr_for_base(&text, branch, target, base)
     }
 
     /// Every pull request opened from this branch, merged and closed ones
@@ -5886,7 +5939,7 @@ impl Repo {
             "--json",
             "number,url,title,baseRefName",
         ]) {
-            Ok(text) => match issue_branch_pr(&text, issue, &branch, base)? {
+            Ok(text) => match issue_branch_pr(&text, issue, &branch, None, base)? {
                 Some(pr) => return Ok(OpenPr::Found(pr)),
                 None => None,
             },
@@ -6161,7 +6214,7 @@ impl Repo {
             argv.push("--draft");
         }
         let created = self.gh_at(Some(cwd), &argv);
-        let found = self.try_pr_for_branch(branch, base);
+        let found = self.try_pr_for_branch(branch, target, base);
         self.record_write(reconcile_pr_creation(branch, created, found))
     }
 
@@ -12062,17 +12115,21 @@ mod tests {
     #[test]
     fn a_pull_request_against_the_wrong_base_does_not_reconcile_creation() {
         let text = r#"[{"number":7,"url":"https://example.test/pull/7","title":"part one","baseRefName":"main"}]"#;
-        assert!(pr_for_base(text, "split-34-2", "split-34-1")
+        assert!(
+            pr_for_base(text, "split-34-2", &PushTarget::Origin, "split-34-1")
+                .unwrap()
+                .is_none()
+        );
+        let found = pr_for_base(text, "split-34-2", &PushTarget::Origin, "main")
             .unwrap()
-            .is_none());
-        let found = pr_for_base(text, "split-34-2", "main").unwrap().unwrap();
+            .unwrap();
         assert_eq!(7, found.number);
     }
 
     #[test]
     fn an_issue_branch_pr_on_another_base_is_refused_by_name() {
         let other = r#"[{"number":70,"url":"https://example.test/pull/70","title":"t","baseRefName":"feat/old"}]"#;
-        let error = issue_branch_pr(other, 43, "issue-43", "main").unwrap_err();
+        let error = issue_branch_pr(other, 43, "issue-43", None, "main").unwrap_err();
         assert_eq!(
             "#43 already has pull request #70 open from `issue-43` into `feat/old`, not `main`. \
              Retarget it, close it, or run `spar resume 70`.",
@@ -12083,15 +12140,15 @@ mod tests {
         // branch is also open.
         let both = r#"[{"number":70,"url":"u70","title":"t","baseRefName":"feat/old"},
                        {"number":71,"url":"u71","title":"t","baseRefName":"main"}]"#;
-        let found = issue_branch_pr(both, 43, "issue-43", "main")
+        let found = issue_branch_pr(both, 43, "issue-43", None, "main")
             .unwrap()
             .unwrap();
         assert_eq!(71, found.number);
 
-        assert!(issue_branch_pr("[]", 43, "issue-43", "main")
+        assert!(issue_branch_pr("[]", 43, "issue-43", None, "main")
             .unwrap()
             .is_none());
-        assert!(issue_branch_pr("gh: HTTP 502", 43, "issue-43", "main").is_err());
+        assert!(issue_branch_pr("gh: HTTP 502", 43, "issue-43", None, "main").is_err());
     }
 
     #[test]
@@ -12129,10 +12186,65 @@ mod tests {
     }
 
     #[test]
+    fn only_a_head_on_the_push_target_is_its_pull_request() {
+        let listed = r#"[
+            {"number":70,"url":"u70","title":"t","baseRefName":"main","isCrossRepository":false},
+            {"number":71,"url":"u71","title":"t","baseRefName":"main","isCrossRepository":true,
+             "headRepositoryOwner":{"login":"other"},"headRepository":{"name":"project"}},
+            {"number":72,"url":"u72","title":"t","baseRefName":"main","isCrossRepository":true,
+             "headRepositoryOwner":{"login":"Someone"},"headRepository":{"name":"project"}},
+            {"number":73,"url":"u73","title":"t","baseRefName":"main","isCrossRepository":true,
+             "headRepositoryOwner":{"login":"someone"},"headRepository":{"name":"other"}}
+        ]"#;
+        let fork = PushTarget::Fork(Fork {
+            owner: "someone".into(),
+            full_name: "someone/project".into(),
+            url: "git@github.com:someone/project.git".into(),
+        });
+        let numbers = |from: Option<&PushTarget>| {
+            based_pr_rows(listed, "issue-42", from)
+                .unwrap()
+                .iter()
+                .map(|row| row.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![70], numbers(Some(&PushTarget::Origin)));
+        assert_eq!(vec![72], numbers(Some(&fork)));
+        assert_eq!(vec![70, 71, 72, 73], numbers(None));
+
+        // The fork's pull request is found ahead of a same-named one listed
+        // first, and so is origin's.
+        let found = pr_for_base(listed, "issue-42", &fork, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(72, found.number);
+        let reversed = r#"[
+            {"number":71,"url":"u71","title":"t","baseRefName":"main","isCrossRepository":true,
+             "headRepositoryOwner":{"login":"other"},"headRepository":{"name":"project"}},
+            {"number":43,"url":"u43","title":"t","baseRefName":"main","isCrossRepository":false}
+        ]"#;
+        let found = pr_for_base(reversed, "issue-42", &PushTarget::Origin, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(43, found.number);
+
+        // A foreign one on another base is no reason to refuse the run's.
+        let foreign = r#"[{"number":71,"url":"u71","title":"t","baseRefName":"feat/old",
+            "isCrossRepository":true,"headRepositoryOwner":{"login":"other"},
+            "headRepository":{"name":"project"}}]"#;
+        assert!(
+            issue_branch_pr(foreign, 42, "issue-42", Some(&PushTarget::Origin), "main")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn only_a_closed_or_merged_pull_request_is_settled() {
         let row = |state: &str| BranchPr {
             number: 1,
             state: state.into(),
+            head: PrHead::default(),
         };
         assert!(row("CLOSED").is_settled());
         assert!(row("MERGED").is_settled());

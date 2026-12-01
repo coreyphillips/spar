@@ -933,11 +933,13 @@ fn implement_and_review(
 
     let description = pr_body(number, &work, checked.as_deref(), &criteria, &repo.style);
     // Asked again: one can open from the branch after the startup lookups.
-    let published = repo.published_pr(number, branch, &base).map_err(|e| {
-        e.with_message(format!(
-            "{e}\n{branch} was already published with this run's work."
-        ))
-    })?;
+    let published = repo
+        .published_pr(number, branch, &target, &base)
+        .map_err(|e| {
+            e.with_message(format!(
+                "{e}\n{branch} was already published with this run's work."
+            ))
+        })?;
     let pr = match published {
         Some(existing) => existing,
         None => {

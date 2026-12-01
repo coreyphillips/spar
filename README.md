@@ -507,6 +507,11 @@ fills its page of 500, spar asks the issue for its linked pull requests instead
 of reading the cut-off list as none. spar also says when the base is not the
 default branch, where GitHub does not record closing links at all.
 
+The issue's links are read again just before spar opens its own pull request,
+because somebody can open one while the agent implements. If one is open by
+then, spar keeps its work on the branch it pushed, opens nothing, and ends the
+issue as escalated, naming the pull request that is already there.
+
 If a branch carries pushed commits that no open pull request accounts for, spar
 refuses rather than force pushing over them, and says how to recover.
 

@@ -10857,6 +10857,22 @@ case "$1 $2" in
         printf '%s\n' '[{"number":70,"url":"https://github.com/example/project/pull/70","title":"Other export","baseRefName":"main","closingIssuesReferences":[{"number":42,"url":"https://github.com/someone/other/issues/42"}]}]'
         exit 0
         ;;
+      "linked-during-implementation:pr list --state open --limit "*)
+        if [ -f "$SPAR_CODE_DIR/implemented" ]; then
+          printf '%s\n' '[{"number":600,"url":"https://github.com/example/project/pull/600","title":"Export feature","baseRefName":"main","closingIssuesReferences":[{"number":42,"url":"https://github.com/example/project/issues/42"}]}]'
+        else
+          printf '%s\n' '[]'
+        fi
+        exit 0
+        ;;
+      "linked-lookup-failure:pr list --state open --limit "*)
+        if [ -f "$SPAR_CODE_DIR/implemented" ]; then
+          printf '%s\n' 'HTTP 502: Bad Gateway' >&2
+          exit 1
+        fi
+        printf '%s\n' '[]'
+        exit 0
+        ;;
       "declined-crowded:pr list --state open --limit "* \
       | "declined-crowded-elsewhere:pr list --state open --limit "* \
       | "past-page-"*":pr list --state open --limit 500 --json number,url,title,baseRefName,closingIssuesReferences")
@@ -11793,6 +11809,66 @@ fn a_pull_request_into_another_base_found_after_publishing_is_not_reviewed_or_me
     let calls = test.log("gh.log");
     assert!(!calls.contains("pr create"), "{calls}");
     assert!(!calls.contains("pr merge"), "{calls}");
+}
+
+/// #600 opens from `export-feature` with `Closes #42` while the agent
+/// implements, after the startup lookup found nothing.
+#[cfg(unix)]
+#[test]
+fn a_linked_pull_request_opened_during_implementation_is_not_duplicated() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "linked-during-implementation");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(
+        said.contains(
+            "https://github.com/example/project/pull/600 is open for #42, so this run did not \
+             open a second pull request. Its work is on origin/issue-42."
+        ),
+        "{said}"
+    );
+    assert!(said.contains("escalated"), "{said}");
+    assert!(!test.log("stages.log").contains("review:"), "{said}");
+    let calls = test.log("gh.log");
+    assert!(!calls.contains("pr create"), "{calls}");
+    assert!(!calls.contains("pr view 600"), "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    let published = test.origin_issue_branch();
+    assert_eq!(
+        "CSV export\n",
+        git(&test.fx.work, &["show", &format!("{published}:export.txt")]),
+        "{said}"
+    );
+}
+
+/// The issue's links cannot be read once the work is published.
+#[cfg(unix)]
+#[test]
+fn a_failed_linked_pull_request_lookup_before_opening_one_is_not_read_as_none_open() {
+    let test = CodeFixture::new();
+
+    let (ok, out, err) = test.run_issue(&[], "linked-lookup-failure");
+
+    assert!(!ok, "{out}\n{err}");
+    let said = format!("{out}{err}");
+    assert!(test.log("stages.log").contains("implement:"), "{said}");
+    assert!(
+        said.contains(
+            "could not check whether a pull request for #42 was opened while it was implemented: \
+             HTTP 502: Bad Gateway. Refusing to open one that could be a duplicate."
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("issue-42 was already published with this run's work."),
+        "{said}"
+    );
+    assert!(!test.origin_issue_branch().is_empty(), "{said}");
+    assert!(!test.log("stages.log").contains("review:"), "{said}");
+    assert!(!test.log("gh.log").contains("pr create"), "{said}");
 }
 
 /// The review approves #43 after it moved from `main` to `feat/old`, its head

@@ -16,8 +16,8 @@ use serde_json::Value;
 use crate::config::{Access, Trust};
 use crate::error::Result;
 pub use crate::model::Author;
-use crate::model::{login_of, Answered, Issue, IssueComment};
-use crate::repo::{on_host, Repo, COMMENT_MARKER, STATE_MARKER};
+use crate::model::{login_of, Answered, Issue, IssueComment, PrView};
+use crate::repo::{on_host, pr_home, PrHome, Repo, COMMENT_MARKER, STATE_MARKER};
 use crate::{logdim, logwarn, spar_err};
 
 const THREADS_QUERY: &str = "\
@@ -281,21 +281,28 @@ impl Repo {
     /// `--paginate` works because the query declares `$endCursor` and returns
     /// `pageInfo`, and each page arrives as its own JSON document.
     pub fn review_threads(&self, number: i64, host: Option<&str>) -> Result<Vec<RawThread>> {
+        let named = ["-F", "owner={owner}", "-F", "repo={repo}"];
+        self.threads_query(number, &on_host(host), &named)
+    }
+
+    /// The same for pull request `number` at `home`, which names its own
+    /// repository rather than taking the checkout's. `-f` and not `-F` there:
+    /// `-F` would send an owner named only in digits as a number.
+    pub(crate) fn review_threads_at(&self, number: i64, home: &PrHome) -> Result<Vec<RawThread>> {
+        let owner = format!("owner={}", home.owner);
+        let name = format!("repo={}", home.name);
+        let named = ["-f", owner.as_str(), "-f", name.as_str()];
+        self.threads_query(number, &["--hostname", home.host], &named)
+    }
+
+    fn threads_query(&self, number: i64, host: &[&str], named: &[&str]) -> Result<Vec<RawThread>> {
         let number = format!("number={number}");
         let query = format!("query={THREADS_QUERY}");
         let text = self.gh(&[
             &["api", "graphql", "--paginate"],
-            &on_host(host)[..],
-            &[
-                "-F",
-                "owner={owner}",
-                "-F",
-                "repo={repo}",
-                "-F",
-                &number,
-                "-f",
-                &query,
-            ],
+            host,
+            named,
+            &["-F", &number, "-f", &query],
         ]
         .concat())?;
         parse_review_threads(&text)
@@ -939,20 +946,32 @@ fn submitted_with_a_body(reviews: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-/// Everything others said on a pull request after `since`, oldest first.
+/// Everything others said on pull request `pr` after `since`, oldest first.
 ///
 /// Every read here is an error when it fails, never an empty answer. Nothing
 /// said is how a second look decides there is nothing new, so a comments read
 /// that failed would settle a reply as never made, after its notification was
 /// already read past.
-pub fn said_since(repo: &Repo, number: i64, since: &str) -> Result<Vec<Said>> {
-    let viewer = repo.viewer_login()?.to_string();
-    let threads = match repo.review_threads(number, None) {
+///
+/// Who the viewer is, and every read, comes from the repository and host in
+/// `pr`'s address. gh's default host can hold a different pull request with
+/// the same owner, name and number, or none at all.
+pub fn said_since(repo: &Repo, pr: &PrView, since: &str) -> Result<Vec<Said>> {
+    let number = pr.number;
+    let home = pr_home(&pr.url, number).ok_or_else(|| {
+        spar_err!(
+            "could not tell which repository holds PR #{number} from its address {:?}, so its \
+             replies could not be read",
+            pr.url
+        )
+    })?;
+    let viewer = repo.viewer_login_on(home.host)?;
+    let threads = match repo.review_threads_at(number, &home) {
         Ok(threads) => threads,
-        Err(_) => threads_from_rest(&repo.try_pr_review_comments(number)?),
+        Err(_) => threads_from_rest(&repo.review_comments_at(number, &home)?),
     };
     let mut out = said_in_threads(&threads, &viewer, since);
-    for review in submitted_with_a_body(repo.try_pr_reviews(number)?) {
+    for review in submitted_with_a_body(repo.reviews_at(number, &home)?) {
         if let Some((_, p)) = loose_comment(&review, "review", CommentKind::ReviewSummary, &viewer)
         {
             if later_than(&p.at, since) {
@@ -960,7 +979,7 @@ pub fn said_since(repo: &Repo, number: i64, since: &str) -> Result<Vec<Said>> {
             }
         }
     }
-    for comment in repo.try_issue_comments(number)? {
+    for comment in repo.issue_comments_at(number, &home)? {
         // Another spar's comment is a review, not a response to this one.
         let body = comment.get("body").and_then(Value::as_str).unwrap_or("");
         if crate::repo::is_spar_comment(body) {

@@ -9075,6 +9075,128 @@ fn a_recheck_without_a_posted_review_on_record_reviews_afresh() {
     assert!(read_record(&fx, 9).posted);
 }
 
+/// A fake `gh` for a second look at pull request `number` on an Enterprise
+/// host, with head `head` and github.com as gh's default host. github.com has
+/// no such pull request, so anything asked of it is a 404. On the Enterprise
+/// host alice replied in a review thread after the review on record.
+/// `SPAR_FAKE_GRAPHQL_FAILS=1` refuses the threads query there, so the reply
+/// can only be read from the inline comments, and `SPAR_FAKE_COMMENTS_FAIL=1`
+/// fails the read of the top level comments.
+fn enterprise_recheck_gh(number: i64, head: &str) -> String {
+    format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "api repos/{{owner}}/{{repo}}/issues/{number} --jq "*"--hostname ghe.example.com") printf 'pr\n' ;;
+  "pr view {number} --json author") printf '%s\n' '{{"author":{{"login":"someone-else"}}}}' ;;
+  "pr view {number} --json headRefOid") printf '%s\n' '{{"headRefOid":"{head}"}}' ;;
+  "pr view {number} "*) printf '%s\n' '{{"number":{number},"url":"https://ghe.example.com/example/project/pull/{number}","title":"PR {number}","body":"","headRefName":"feature-{number}","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
+  "api user --hostname ghe.example.com --jq .login") printf 'viewer\n' ;;
+  "api graphql --paginate --hostname ghe.example.com -f owner=example -f repo=project -F number={number} "*)
+    if [ "${{SPAR_FAKE_GRAPHQL_FAILS:-}}" = 1 ]; then printf 'gh: Something went wrong\n' >&2; exit 1; fi
+    printf '%s\n' '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"id":"T1","isResolved":false,"viewerCanResolve":true,"path":"src/net.rs","line":88,"comments":{{"totalCount":1,"nodes":[{{"id":"c11","databaseId":11,"body":"Bounded now.","createdAt":"2026-02-01T00:00:00Z","authorAssociation":"CONTRIBUTOR","author":{{"login":"alice","__typename":"User"}}}}]}}}}]}}}}}}}}}}' ;;
+  "api --paginate repos/example/project/pulls/{number}/comments --hostname ghe.example.com")
+    printf '%s\n' '[{{"id":11,"body":"Bounded now.","created_at":"2026-02-01T00:00:00Z","path":"src/net.rs","line":88,"author_association":"CONTRIBUTOR","user":{{"login":"alice","type":"User"}}}}]' ;;
+  "api --paginate repos/example/project/pulls/{number}/reviews --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/example/project/issues/{number}/comments --hostname ghe.example.com")
+    if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1; fi
+    printf '[]\n' ;;
+  "api -X POST repos/example/project/pulls/{number}/reviews --hostname ghe.example.com "*) : ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    )
+}
+
+/// `spar review 5 --recheck` after a push, on a pull request with a posted
+/// review on record, against `enterprise_recheck_gh`.
+fn enterprise_recheck(tag: &str, env: &[(&str, &str)]) -> (Fixture, bool, String, String) {
+    let fx = repo(tag);
+    let before = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
+    write_record(&fx, 5, &blocking_record(&before));
+    commit(&fx.work, "file.txt", "bounded\n", "check the bound");
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
+    let after = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    let (ok, out, log) = review_run_with(
+        &fx,
+        &["5", "--recheck"],
+        RECHECK_FIXED,
+        RECHECK_FIXED,
+        &enterprise_recheck_gh(5, &after),
+        env,
+        "",
+    );
+    (fx, ok, out, log)
+}
+
+/// That nothing a second look asked went to gh's default host.
+fn asked_enterprise_only(log: &str) {
+    for line in log.lines().filter(|l| l.starts_with("api ")) {
+        assert!(line.contains("--hostname ghe.example.com"), "{line}\n{log}");
+    }
+}
+
+/// A second look at an Enterprise pull request reads the replies on that host
+/// and in that repository. It used to read them from gh's default host, where
+/// a 404 stopped it before it could post, and where a pull request with the
+/// same name and number would have answered for this one.
+#[test]
+#[cfg(unix)]
+fn an_enterprise_recheck_reads_replies_on_its_own_host() {
+    let (_fx, ok, out, log) = enterprise_recheck("recheckghe", &[]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(out.contains("new commits and 1 response since"), "{out}");
+    for read in [
+        "api user --hostname ghe.example.com --jq .login",
+        "api graphql --paginate --hostname ghe.example.com -f owner=example -f repo=project -F \
+         number=5 ",
+        "api --paginate repos/example/project/pulls/5/reviews --hostname ghe.example.com",
+        "api --paginate repos/example/project/issues/5/comments --hostname ghe.example.com",
+        "api -X POST repos/example/project/pulls/5/reviews --hostname ghe.example.com ",
+    ] {
+        assert!(log.contains(read), "{read}\n{log}");
+    }
+    asked_enterprise_only(&log);
+}
+
+/// When the threads query is refused, the inline comments it falls back to
+/// come from the same host and repository.
+#[test]
+#[cfg(unix)]
+fn an_enterprise_recheck_falls_back_to_inline_comments_on_its_own_host() {
+    let (_fx, ok, out, log) =
+        enterprise_recheck("recheckgherest", &[("SPAR_FAKE_GRAPHQL_FAILS", "1")]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(out.contains("new commits and 1 response since"), "{out}");
+    assert!(
+        log.contains(
+            "api --paginate repos/example/project/pulls/5/comments --hostname ghe.example.com"
+        ),
+        "{log}"
+    );
+    asked_enterprise_only(&log);
+}
+
+/// A failed read of the replies on the Enterprise host stops the second look
+/// before anything is posted, and the record stays for the next try.
+#[test]
+#[cfg(unix)]
+fn an_enterprise_recheck_stops_when_its_own_host_cannot_be_read() {
+    let (fx, ok, out, log) =
+        enterprise_recheck("recheckghefails", &[("SPAR_FAKE_COMMENTS_FAIL", "1")]);
+
+    assert!(!ok, "{out}");
+    assert!(out.contains("HTTP 502"), "{out}");
+    assert!(!log.contains("api -X"), "{log}");
+    assert_eq!(0, read_record(&fx, 5).rechecks);
+    asked_enterprise_only(&log);
+}
+
 // ---------------------------------------------------------------------------
 // Reviewing after the merge
 // ---------------------------------------------------------------------------
@@ -9473,7 +9595,7 @@ case "$*" in
   "issue comment 42 "*) : ;;
   "issue view 42 "*) printf '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"%s","url":"https://github.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}\n' "${{SPAR_FAKE_ISSUE_STATE:-OPEN}}" ;;
   "api repos/{{owner}}/{{repo}}/compare/"*) printf '3\n' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*)
+  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com")
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     if [ -f "${{SPAR_FAKE_COMMENTS:-/nonexistent}}" ]; then cat "$SPAR_FAKE_COMMENTS"; else printf '[]\n'; fi ;;
   "api --paginate "*) printf '[]\n' ;;

@@ -6541,9 +6541,24 @@ impl Repo {
 
     /// Every review on pull request `number` at `home`, and an error when
     /// GitHub could not be read.
-    fn reviews_at(&self, number: i64, home: &PrHome) -> Result<Vec<Value>> {
-        let path = home.reviews(number);
-        try_parse_comment_pages(&self.gh(&["api", "--paginate", &path, "--hostname", home.host])?)
+    pub(crate) fn reviews_at(&self, number: i64, home: &PrHome) -> Result<Vec<Value>> {
+        self.pages_at(&home.reviews(number), home.host)
+    }
+
+    /// The inline comments on pull request `number` at `home`, without their
+    /// threads, and an error when GitHub could not be read.
+    pub(crate) fn review_comments_at(&self, number: i64, home: &PrHome) -> Result<Vec<Value>> {
+        self.pages_at(&home.review_comments(number), home.host)
+    }
+
+    /// The top level comments on pull request `number` at `home`, and an error
+    /// when GitHub could not be read.
+    pub(crate) fn issue_comments_at(&self, number: i64, home: &PrHome) -> Result<Vec<Value>> {
+        self.pages_at(&home.issue_comments(number), home.host)
+    }
+
+    fn pages_at(&self, path: &str, host: &str) -> Result<Vec<Value>> {
+        try_parse_comment_pages(&self.gh(&["api", "--paginate", path, "--hostname", host])?)
     }
 
     /// Submit a formal review, or a comment carrying the verdict's words when
@@ -10661,21 +10676,32 @@ pub(crate) fn on_host(host: Option<&str>) -> Vec<&str> {
 
 /// The host and repository of one pull request, read from its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PrHome<'a> {
-    host: &'a str,
-    owner: &'a str,
-    name: &'a str,
+pub(crate) struct PrHome<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) name: &'a str,
 }
 
 impl PrHome<'_> {
     fn reviews(&self, number: i64) -> String {
         format!("repos/{}/{}/pulls/{number}/reviews", self.owner, self.name)
     }
+
+    fn review_comments(&self, number: i64) -> String {
+        format!("repos/{}/{}/pulls/{number}/comments", self.owner, self.name)
+    }
+
+    fn issue_comments(&self, number: i64) -> String {
+        format!(
+            "repos/{}/{}/issues/{number}/comments",
+            self.owner, self.name
+        )
+    }
 }
 
 /// Where `https://host/owner/name/pull/{number}` is. None for any other
 /// address, a different pull request's included.
-fn pr_home(url: &str, number: i64) -> Option<PrHome<'_>> {
+pub(crate) fn pr_home(url: &str, number: i64) -> Option<PrHome<'_>> {
     let mut parts = url.trim().split_once("://")?.1.split('/');
     let mut next = || parts.next().filter(|part| !part.is_empty());
     let (host, owner, name) = (next()?, next()?, next()?);
@@ -14048,6 +14074,14 @@ mod linked_pr_tests {
         let home = pr_home("https://ghe.example.com/example/project/pull/7\n", 7).unwrap();
         assert_eq!("ghe.example.com", home.host);
         assert_eq!("repos/example/project/pulls/7/reviews", home.reviews(7));
+        assert_eq!(
+            "repos/example/project/pulls/7/comments",
+            home.review_comments(7)
+        );
+        assert_eq!(
+            "repos/example/project/issues/7/comments",
+            home.issue_comments(7)
+        );
         for url in [
             "",
             "https://ghe.example.com/example/project/pull/8",

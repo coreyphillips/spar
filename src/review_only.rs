@@ -1568,7 +1568,7 @@ fn recheck_inner(
         return Ok(moved_run(state, behind_note(&pr, &live)));
     };
     let moved = !current.eq_ignore_ascii_case(&record.head);
-    let said = comments::said_since(repo, pr_number, &record.reviewed_at)?;
+    let said = comments::said_since(repo, &pr, &record.reviewed_at)?;
     if !moved && said.is_empty() {
         return Ok(nothing_new(repo, pr_number, &record, state, mode));
     }

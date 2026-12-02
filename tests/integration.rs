@@ -7699,12 +7699,18 @@ fn review_with_verdict_submits_a_formal_approval_and_leaves_a_record() {
     assert_eq!(20, record.reviewed_at.len(), "{}", record.reviewed_at);
 }
 
-/// `spar review 42 70 --verdict` with clean reviewers, where PR #70 closes
-/// `links` and every open pull request lookup fails. With `reachable` the
+/// `spar review <args> --verdict` with clean reviewers, where PR #70 closes
+/// `links`. #41 and #42 are issues. #41's branch has PR #70 open from it, and
+/// every other open pull request lookup fails. With `reachable` the
 /// repository probe answers, so the lookup is an error. Without it the lookup
 /// comes back unavailable. Returns success, the output, and the gh log.
 #[cfg(unix)]
-fn review_after_a_failed_lookup(tag: &str, links: &str, reachable: bool) -> (bool, String, String) {
+fn review_after_a_failed_lookup(
+    tag: &str,
+    args: &[&str],
+    links: &str,
+    reachable: bool,
+) -> (bool, String, String) {
     let fx = repo(tag);
     git(
         &fx.work,
@@ -7718,8 +7724,12 @@ fn review_after_a_failed_lookup(tag: &str, links: &str, reachable: bool) -> (boo
          GitHub host\\n' >&2; exit 1"
     };
     let arms = format!(
-        r#"  "api repos/{{owner}}/{{repo}}/issues/42") printf 'issue\n' ;;
-  "pr list") printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1 ;;
+        r#"  "api repos/{{owner}}/{{repo}}/issues/41"|"api repos/{{owner}}/{{repo}}/issues/42") printf 'issue\n' ;;
+  "pr list")
+    case "$*" in
+      *"--head issue-41 "*) printf '%s\n' '[{{"number":70,"url":"https://github.com/example/project/pull/70","title":"PR 70","baseRefName":"main"}}]' ;;
+      *) printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1 ;;
+    esac ;;
   "repo view") {probe} ;;
   "issue view") printf '{{"number":%s,"title":"Issue %s","body":"Requirements of local issue %s","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/%s"}}\n' "$3" "$3" "$3" "$3" ;;
   *) printf 'unexpected gh call"#
@@ -7730,13 +7740,9 @@ fn review_after_a_failed_lookup(tag: &str, links: &str, reachable: bool) -> (boo
             &format!(r#""closingIssuesReferences":{links}"#),
         )
         .replace("  *) printf 'unexpected gh call", &arms);
-    review_run(
-        &fx,
-        &["42", "70", "--verdict"],
-        CLEAN_REVIEW,
-        CLEAN_REVIEW,
-        &gh,
-    )
+    let mut argv = args.to_vec();
+    argv.push("--verdict");
+    review_run(&fx, &argv, CLEAN_REVIEW, CLEAN_REVIEW, &gh)
 }
 
 /// PR #70 also closes #41, which it lists first, so a review would be against
@@ -7749,7 +7755,7 @@ fn a_named_pr_closing_an_issue_whose_lookup_failed_gets_no_verdict() {
         ("reviewlookuperror", true),
         ("reviewlookupunavailable", false),
     ] {
-        let (ok, out, log) = review_after_a_failed_lookup(tag, links, reachable);
+        let (ok, out, log) = review_after_a_failed_lookup(tag, &["42", "70"], links, reachable);
 
         assert!(!ok, "{out}");
         assert!(!submitted_a_review(&log), "{log}");
@@ -7763,6 +7769,45 @@ fn a_named_pr_closing_an_issue_whose_lookup_failed_gets_no_verdict() {
     }
 }
 
+/// The same pull request reached through #41 instead of by number. Reviewed,
+/// it would be against #41's requirements, and #42 would go unread.
+#[cfg(unix)]
+#[test]
+fn a_pr_found_through_another_issue_gets_no_verdict_when_it_closes_a_failed_one() {
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#;
+    for (tag, reachable) in [
+        ("reviewviaissuelookuperror", true),
+        ("reviewviaissuelookupunavailable", false),
+    ] {
+        let (ok, out, log) = review_after_a_failed_lookup(tag, &["42", "41"], links, reachable);
+
+        assert!(!ok, "{out}");
+        assert!(!submitted_a_review(&log), "{log}");
+        assert!(!log.contains("pr comment"), "{log}");
+        assert!(!log.contains("issue view 41"), "{log}");
+        assert!(out.contains("#42    error"), "{out}");
+        assert!(out.contains("#70    error"), "{out}");
+        assert!(
+            out.contains("not reviewed: the pull request lookup failed for #42, which it closes"),
+            "{out}"
+        );
+    }
+}
+
+/// Found through #41 and closing only #41, it is reviewed as asked.
+#[cfg(unix)]
+#[test]
+fn a_pr_found_through_another_issue_is_reviewed_when_it_does_not_close_the_failed_one() {
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"}]"#;
+    let (ok, out, log) =
+        review_after_a_failed_lookup("reviewviaissueother", &["42", "41"], links, true);
+
+    assert!(!ok, "{out}");
+    assert!(submitted_a_review(&log), "{log}");
+    assert!(out.contains("#42    error"), "{out}");
+    assert!(out.contains("#70    clean"), "{out}");
+}
+
 /// A pull request that does not close the issue is reviewed as asked, and the
 /// run still fails for the issue it could not look up.
 #[cfg(unix)]
@@ -7773,7 +7818,7 @@ fn a_failed_issue_lookup_fails_the_review_run() {
         ("reviewlookuperrorother", true),
         ("reviewlookupunavailableother", false),
     ] {
-        let (ok, out, log) = review_after_a_failed_lookup(tag, links, reachable);
+        let (ok, out, log) = review_after_a_failed_lookup(tag, &["42", "70"], links, reachable);
 
         assert!(!ok, "{out}");
         assert!(submitted_a_review(&log), "{log}");

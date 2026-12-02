@@ -7434,7 +7434,7 @@ case "$1 $2" in
         if [ "${{SPAR_FAKE_LINKS:-}}" = 1 ]; then
           printf '%s\n' '{{"id":123,"html_url":"https://github.com/example/project/pull/{number}#pullrequestreview-123"}}'
         fi ;;
-      *"/reviews -f "*)
+      *"/reviews --hostname github.com -f "*)
         if [ "${{SPAR_FAKE_LINKS:-}}" = 1 ]; then
           printf '%s\n' '{{"id":124,"html_url":"https://github.com/example/project/pull/{number}#pullrequestreview-124"}}'
         fi ;;
@@ -7605,6 +7605,171 @@ fn a_post_with_no_address_still_succeeds_without_a_link() {
     );
 }
 
+/// `review_gh` for a pull request read from an Enterprise host, with
+/// github.com as gh's default host. github.com has an example/project of its
+/// own, signed in as another account, and accepts a review there as well.
+/// A review sent with line comments is refused when `SPAR_FAKE_INLINE_FAILS=1`.
+fn enterprise_review_gh(number: i64, head: &str) -> String {
+    format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "api repos/{{owner}}/{{repo}}/issues/{number} --jq "*"--hostname ghe.example.com") printf 'pr\n' ;;
+  "pr view {number} --json author") printf '%s\n' '{{"author":{{"login":"someone-else"}}}}' ;;
+  "pr view {number} --json headRefOid") printf '%s\n' '{{"headRefOid":"{head}"}}' ;;
+  "pr view {number} "*) printf '%s\n' '{{"number":{number},"url":"https://ghe.example.com/example/project/pull/{number}","title":"PR {number}","body":"","headRefName":"feature-{number}","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
+  "api graphql "*) printf '%s\n' '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[]}}}}}}}}}}' ;;
+  "api -X POST repos/example/project/pulls/{number}/reviews --hostname ghe.example.com "*)
+    case "$*" in
+      *"--input -"*)
+        cat > /dev/null
+        if [ "${{SPAR_FAKE_INLINE_FAILS:-}}" = 1 ]; then
+          printf 'gh: Validation Failed (HTTP 422)\n' >&2; exit 1
+        fi
+        printf '%s\n' '{{"id":123,"html_url":"https://ghe.example.com/example/project/pull/{number}#pullrequestreview-123"}}' ;;
+      *) printf '%s\n' '{{"id":124,"html_url":"https://ghe.example.com/example/project/pull/{number}#pullrequestreview-124"}}' ;;
+    esac ;;
+  "api user --hostname ghe.example.com "*) printf 'viewer\n' ;;
+  "api --paginate repos/example/project/pulls/{number}/reviews --hostname ghe.example.com") printf '[]\n' ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api user "*) printf 'default-account\n' ;;
+  "api --paginate "*) printf '[]\n' ;;
+  "api -X POST "*)
+    case "$*" in *"--input -"*) cat > /dev/null ;; esac
+    printf '%s\n' '{{"id":999,"html_url":"https://github.com/example/project/pull/{number}#pullrequestreview-999"}}' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    )
+}
+
+/// That everything a review asked or wrote went to the Enterprise host.
+fn reviewed_on_enterprise_only(log: &str) {
+    assert!(
+        log.contains("api user --hostname ghe.example.com --jq .login"),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "api --paginate repos/example/project/pulls/5/reviews --hostname ghe.example.com"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("default-account"), "{log}");
+    for line in log
+        .lines()
+        .filter(|l| l.starts_with("api user") || l.contains("/reviews"))
+    {
+        assert!(line.contains("--hostname ghe.example.com"), "{line}\n{log}");
+    }
+}
+
+/// A verdict on a pull request read from an Enterprise host goes to that host
+/// and that repository. It used to go to the same name on gh's default host,
+/// as another account, and the review github.com accepted there was reported
+/// as the one submitted.
+#[test]
+#[cfg(unix)]
+fn a_verdict_on_an_enterprise_pull_request_is_posted_on_its_own_host() {
+    let fx = repo("reviewghe");
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let (ok, out, log) = review_run(
+        &fx,
+        &["5", "--verdict"],
+        CLEAN_REVIEW,
+        CLEAN_REVIEW,
+        &enterprise_review_gh(5, &head),
+    );
+
+    assert!(ok, "{out}\n{log}");
+    linked(
+        &out,
+        5,
+        "https://ghe.example.com/example/project/pull/5#pullrequestreview-124",
+    );
+    assert!(
+        log.contains(&format!(
+            "api -X POST repos/example/project/pulls/5/reviews --hostname ghe.example.com -f \
+             commit_id={head} -f event=APPROVE -f body="
+        )),
+        "{log}"
+    );
+    reviewed_on_enterprise_only(&log);
+}
+
+/// The read back after a refused review, and the review that goes up again
+/// without its line comments, stay on the Enterprise host too.
+#[test]
+#[cfg(unix)]
+fn a_refused_enterprise_review_is_read_back_and_resent_on_its_own_host() {
+    let (fx, head) = inline_fixture("reviewgherefused", None);
+
+    let (ok, out, log) = review_run_with(
+        &fx,
+        &["5", "--verdict"],
+        ONE_BLOCKER_REVIEW,
+        ONE_BLOCKER_REVIEW,
+        &enterprise_review_gh(5, &head),
+        &[("SPAR_FAKE_INLINE_FAILS", "1")],
+        "",
+    );
+
+    assert!(ok, "{out}\n{log}");
+    assert!(out.contains("did not go up"), "{out}");
+    assert!(
+        log.contains(
+            "api -X POST repos/example/project/pulls/5/reviews --hostname ghe.example.com --input -"
+        ),
+        "{log}"
+    );
+    assert_eq!(
+        2,
+        log.matches("api --paginate repos/example/project/pulls/5/reviews --hostname")
+            .count(),
+        "the duplicate check, then the read back:\n{log}"
+    );
+    linked(
+        &out,
+        5,
+        "https://ghe.example.com/example/project/pull/5#pullrequestreview-124",
+    );
+    reviewed_on_enterprise_only(&log);
+}
+
+/// A pull request whose address names no repository gets no review, rather
+/// than one sent wherever gh's default host would put it.
+#[test]
+#[cfg(unix)]
+fn a_review_is_not_posted_when_the_pull_requests_address_names_no_repository() {
+    let fx = repo("reviewnohome");
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    let url = r#""url":"https://github.com/example/project/pull/5","#;
+    let gh = review_gh(5, &head, "someone-else");
+    assert!(gh.contains(url), "{gh}");
+    let gh = gh.replace(url, r#""url":"","#);
+
+    let (ok, out, log) = review_run(&fx, &["5", "--verdict"], CLEAN_REVIEW, CLEAN_REVIEW, &gh);
+
+    assert!(
+        out.contains("could not tell which repository holds PR #5"),
+        "{out}\n{log}"
+    );
+    assert!(
+        out.contains("writes: 1 attempted, 0 succeeded, 1 failed"),
+        "{out}"
+    );
+    assert!(!ok, "{out}");
+    for write in ["api -X", "api user", "api --paginate"] {
+        assert!(
+            !log.lines().any(|l| l.starts_with(write)),
+            "{write}:\n{log}"
+        );
+    }
+}
+
 /// `spar post` names the comment it made.
 #[test]
 #[cfg(unix)]
@@ -7687,13 +7852,13 @@ esac
 /// names none is attached to whatever the head is when it arrives.
 fn review_post(number: i64, commit: &str, event: &str) -> String {
     format!(
-        "api -X POST repos/{{owner}}/{{repo}}/pulls/{number}/reviews -f commit_id={commit} -f \
-         event={event} -f body="
+        "api -X POST repos/example/project/pulls/{number}/reviews --hostname github.com -f \
+         commit_id={commit} -f event={event} -f body="
     )
 }
 
 fn submitted_a_review(log: &str) -> bool {
-    log.contains("/reviews -f commit_id=")
+    log.contains(" -f commit_id=")
 }
 
 const CLEAN_REVIEW: &str =
@@ -8277,7 +8442,8 @@ fn inline_fixture(tag: &str, changed: Option<usize>) -> (Fixture, String) {
     (fx, head)
 }
 
-const INLINE_POST: &str = "api -X POST repos/{owner}/{repo}/pulls/5/reviews --input -";
+const INLINE_POST: &str =
+    "api -X POST repos/example/project/pulls/5/reviews --hostname github.com --input -";
 
 fn sent_review(path: &Path) -> serde_json::Value {
     let text = std::fs::read_to_string(path)
@@ -9323,7 +9489,7 @@ case "$*" in
   "api graphql "*)
     if [ -f "${{SPAR_FAKE_THREADS:-/nonexistent}}" ]; then cat "$SPAR_FAKE_THREADS"
     else printf '%s\n' '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[]}}}}}}}}}}'; fi ;;
-  "api -X POST repos/{{owner}}/{{repo}}/pulls/{number}/reviews "*)
+  "api -X POST repos/example/project/pulls/{number}/reviews --hostname github.com "*)
     if [ "${{SPAR_FAKE_REVIEW_FAILS:-}}" = 1 ]; then printf 'gh: Unprocessable Entity (HTTP 422)\n' >&2; exit 1; fi ;;
   "pr comment "*) : ;;
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;

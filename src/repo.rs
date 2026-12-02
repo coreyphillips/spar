@@ -6527,17 +6527,23 @@ impl Repo {
         self.record_write(result)
     }
 
-    /// Whether the viewer wrote this pull request. GitHub refuses to let an
+    /// Whether `viewer` wrote this pull request. GitHub refuses to let an
     /// author approve or request changes on their own, so a verdict on one can
     /// only ever be a comment.
-    fn pr_is_own(&self, number: i64) -> Result<bool> {
+    fn pr_is_own(&self, number: i64, viewer: &str) -> Result<bool> {
         let text = self.gh(&["pr", "view", &number.to_string(), "--json", "author"])?;
         let author = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| v.get("author")?.get("login")?.as_str().map(str::to_string))
             .unwrap_or_default();
-        let viewer = self.viewer_login()?.to_string();
-        Ok(!author.is_empty() && crate::comments::same_login(&author, &viewer))
+        Ok(!author.is_empty() && crate::comments::same_login(&author, viewer))
+    }
+
+    /// Every review on pull request `number` at `home`, and an error when
+    /// GitHub could not be read.
+    fn reviews_at(&self, number: i64, home: &PrHome) -> Result<Vec<Value>> {
+        let path = home.reviews(number);
+        try_parse_comment_pages(&self.gh(&["api", "--paginate", &path, "--hostname", home.host])?)
     }
 
     /// Submit a formal review, or a comment carrying the verdict's words when
@@ -6565,19 +6571,33 @@ impl Repo {
     /// Either body standing on `commit` already is this review, so a rerun
     /// after the fallback landed does not post it again.
     ///
+    /// Every call goes to the repository and host in `pr`'s address, and
+    /// nothing is posted when that cannot be read. `gh api` sends a path to
+    /// gh's default host, which can hold a different pull request with the
+    /// same owner, name and number.
+    ///
     /// The address of whichever review stands is returned when GitHub gave
     /// one.
     pub fn submit_review(
         &self,
-        number: i64,
+        pr: &PrView,
         verdict: Option<crate::model::ReviewVerdict>,
         body: &str,
         full: &str,
         commit: &str,
         comments: &[InlineComment],
     ) -> Result<Option<String>> {
+        let number = pr.number;
+        let home = self.record_failed_write(pr_home(&pr.url, number).ok_or_else(|| {
+            spar_err!(
+                "could not tell which repository holds PR #{number} from its address {:?}, so \
+                 the review was not posted",
+                pr.url
+            )
+        }))?;
+        let viewer = self.record_failed_write(self.viewer_login_on(home.host))?;
         let own = match verdict {
-            Some(_) => self.record_failed_write(self.pr_is_own(number))?,
+            Some(_) => self.record_failed_write(self.pr_is_own(number, &viewer))?,
             None => false,
         };
         let prepare = |body: &str| {
@@ -6598,8 +6618,7 @@ impl Repo {
             });
         }
         let either = [body.as_str(), full.as_str()];
-        let viewer = self.record_failed_write(self.viewer_login())?.to_string();
-        let reviews = self.record_failed_write(self.try_pr_reviews(number))?;
+        let reviews = self.record_failed_write(self.reviews_at(number, &home))?;
         if let Some(review) = viewer_review(&reviews, &viewer, &either, commit) {
             return Ok(html_url(review));
         }
@@ -6608,11 +6627,21 @@ impl Repo {
             _ => "COMMENT",
         };
         let result = if inline.is_empty() {
-            self.post_review(number, &full, &viewer, commit, event)
+            self.post_review(number, &home, &full, &viewer, commit, event)
         } else {
-            let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
+            let path = home.reviews(number);
             let payload = review_payload(commit, event, &body, &inline).to_string();
-            match self.gh_stdin(&["api", "-X", "POST", &path, "--input", "-"], &payload) {
+            let argv = [
+                "api",
+                "-X",
+                "POST",
+                &path,
+                "--hostname",
+                home.host,
+                "--input",
+                "-",
+            ];
+            match self.gh_stdin(&argv, &payload) {
                 Ok(response) => Ok(review_url(&response)),
                 Err(post_error) if !refused(&post_error) => reconcile_review_post(
                     number,
@@ -6620,16 +6649,16 @@ impl Repo {
                     &viewer,
                     commit,
                     post_error,
-                    self.try_pr_reviews(number),
+                    self.reviews_at(number, &home),
                 ),
-                Err(post_error) => match self.try_pr_reviews(number) {
+                Err(post_error) => match self.reviews_at(number, &home) {
                     Ok(reviews) if !has_viewer_review(&reviews, &viewer, &either, commit) => {
                         logwarn!(
                             "the review of #{number} with its line comments did not go up ({}), \
                              so it is going up with every finding in its body only",
                             post_error.last_line()
                         );
-                        self.post_review(number, &full, &viewer, commit, event)
+                        self.post_review(number, &home, &full, &viewer, commit, event)
                     }
                     reviews => {
                         reconcile_review_post(number, &either, &viewer, commit, post_error, reviews)
@@ -6644,17 +6673,20 @@ impl Repo {
     fn post_review(
         &self,
         number: i64,
+        home: &PrHome,
         body: &str,
         viewer: &str,
         commit: &str,
         event: &str,
     ) -> Result<Option<String>> {
-        let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
+        let path = home.reviews(number);
         let posted = self.gh(&[
             "api",
             "-X",
             "POST",
             &path,
+            "--hostname",
+            home.host,
             "-f",
             &format!("commit_id={commit}"),
             "-f",
@@ -6670,7 +6702,7 @@ impl Repo {
                 viewer,
                 commit,
                 post_error,
-                self.try_pr_reviews(number),
+                self.reviews_at(number, home),
             ),
         }
     }
@@ -10632,6 +10664,30 @@ pub(crate) fn on_host(host: Option<&str>) -> Vec<&str> {
     host.map_or(vec![], |host| vec!["--hostname", host])
 }
 
+/// The host and repository of one pull request, read from its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrHome<'a> {
+    host: &'a str,
+    owner: &'a str,
+    name: &'a str,
+}
+
+impl PrHome<'_> {
+    fn reviews(&self, number: i64) -> String {
+        format!("repos/{}/{}/pulls/{number}/reviews", self.owner, self.name)
+    }
+}
+
+/// Where `https://host/owner/name/pull/{number}` is. None for any other
+/// address, a different pull request's included.
+fn pr_home(url: &str, number: i64) -> Option<PrHome<'_>> {
+    let mut parts = url.trim().split_once("://")?.1.split('/');
+    let mut next = || parts.next().filter(|part| !part.is_empty());
+    let (host, owner, name) = (next()?, next()?, next()?);
+    let numbered = next()? == "pull" && next()? == number.to_string();
+    (numbered && next().is_none()).then_some(PrHome { host, owner, name })
+}
+
 /// Both halves together, for the tests that hold the real payload.
 pub fn find_linked_pr(json: &str, issue: i64) -> Option<PrRef> {
     pick_linked_pr(&linked_pr_rows(json)?, issue)
@@ -13990,6 +14046,24 @@ mod linked_pr_tests {
             host_of("https://ghe.example.com/example/project/pull/7")
         );
         assert_eq!(None, host_of("pull/7"));
+    }
+
+    #[test]
+    fn a_review_goes_to_the_repository_and_host_in_the_pull_requests_address() {
+        let home = pr_home("https://ghe.example.com/example/project/pull/7\n", 7).unwrap();
+        assert_eq!("ghe.example.com", home.host);
+        assert_eq!("repos/example/project/pulls/7/reviews", home.reviews(7));
+        for url in [
+            "",
+            "https://ghe.example.com/example/project/pull/8",
+            "https://ghe.example.com/example/project/issues/7",
+            "https://ghe.example.com/example/project/pull/7/files",
+            "https://ghe.example.com//project/pull/7",
+            "https://example.invalid/pr/7",
+            "ghe.example.com/example/project/pull/7",
+        ] {
+            assert_eq!(None, pr_home(url, 7), "{url}");
+        }
     }
 
     /// A fork PR cannot be pushed to, so the flag has to survive parsing.

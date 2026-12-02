@@ -7720,18 +7720,13 @@ impl Repo {
         self.record_write(written)
     }
 
-    /// Top level comments. Works for issues and pull requests alike, because
-    /// GitHub serves both from the issues endpoint.
-    ///
-    /// Nothing when they cannot be read, which suits a reader that is going to
-    /// go on regardless. A caller deciding whether it has already written here
-    /// wants `try_issue_comments`, since for that one no comments and no answer
-    /// are opposite answers.
-    pub fn issue_comments(&self, number: i64, host: &str) -> Vec<Value> {
+    /// Top level comments on `host`. Works for issues and pull requests alike,
+    /// because GitHub serves both from the issues endpoint.
+    pub fn issue_comments(&self, number: i64, host: &str) -> Result<Vec<Value>> {
         self.issue_comments_on(number, Some(host))
-            .unwrap_or_default()
     }
 
+    /// The same on gh's default host.
     pub fn try_issue_comments(&self, number: i64) -> Result<Vec<Value>> {
         self.issue_comments_on(number, None)
     }

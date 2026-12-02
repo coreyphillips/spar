@@ -755,14 +755,23 @@ fn inner_pr(
             let (dir, branch) = repo.worktree_for_pr(&pr, &target)?;
             (dir, Some((branch, target)))
         }
-        // The read only checkout is origin's `refs/pull/N/head`, which is
-        // only this pull request when origin is its repository.
-        None if !pr.is_cross_repository => bail!(
-            "PR #{number} has its branch in a repository spar could not confirm is origin. \
-             Nothing was pushed and its comments were not answered, since origin's copy of the \
-             pull request could be another one. Run checkin from a checkout whose origin is the \
-             pull request's repository."
-        ),
+        // `refs/pull/N/head` is only this pull request on a remote that is
+        // its repository.
+        None if !pr.is_cross_repository => {
+            let Some(remote) = repo.pr_read_remote(&pr) else {
+                bail!(
+                    "PR #{number} has its branch in a repository spar could not confirm is \
+                     origin, and no remote here names it. Nothing was pushed and its comments \
+                     were not answered. Run checkin from a checkout with a remote for the pull \
+                     request's repository."
+                )
+            };
+            log!(
+                "PR #{number} {}. Answering the comments from {remote}.",
+                Repo::no_push_reason(&pr)
+            );
+            (repo.worktree_for_pr_head_from(number, &remote)?, None)
+        }
         None => {
             log!(
                 "PR #{number} {}. Answering the comments.",

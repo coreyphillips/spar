@@ -1240,24 +1240,38 @@ fn pr_head_repository(pr: &PrView) -> Option<String> {
 /// The same `owner/repo` on another host is another repository. An SSH host
 /// alias cannot be told from one without reading the SSH config, so a remote
 /// behind one is placed the way a local path is.
+///
+/// Origin is fetched from its fetch URL, which is also the one gh reads, so
+/// it is only the target when both of its URLs name the repository. A
+/// separate push URL that cannot be placed could send the fix anywhere.
 fn same_repository_target(
     pr: &PrView,
-    origin_url: &str,
+    origin_fetch_url: &str,
+    origin_push_url: &str,
     only_origin: impl FnOnce() -> bool,
 ) -> Option<PushTarget> {
-    let on_pr_host = host_of(&pr.url)
-        .zip(url_host(origin_url))
-        .is_some_and(|(pr, origin)| pr.eq_ignore_ascii_case(origin));
-    match (pr_head_repository(pr), url_repository(origin_url)) {
-        (Some(head), Some(origin)) if on_pr_host && head.eq_ignore_ascii_case(origin) => {
-            Some(PushTarget::Origin)
+    match pr_head_repository(pr) {
+        Some(head) if pr_repository_at(pr, origin_push_url).is_some() => {
+            let names_head =
+                |url| pr_repository_at(pr, url).is_some_and(|repo| head.eq_ignore_ascii_case(repo));
+            if names_head(origin_push_url) && names_head(origin_fetch_url) {
+                return Some(PushTarget::Origin);
+            }
+            Some(PushTarget::Base {
+                url: fork_url(origin_push_url, &head)?,
+                full_name: head,
+            })
         }
-        (Some(head), Some(_)) if on_pr_host => Some(PushTarget::Base {
-            url: fork_url(origin_url, &head)?,
-            full_name: head,
-        }),
-        _ => only_origin().then_some(PushTarget::Origin),
+        _ => (origin_fetch_url == origin_push_url && only_origin()).then_some(PushTarget::Origin),
     }
+}
+
+/// The `owner/repo` a remote URL names on the pull request's host.
+fn pr_repository_at<'a>(pr: &PrView, url: &'a str) -> Option<&'a str> {
+    let on_pr_host = host_of(&pr.url)
+        .zip(url_host(url))
+        .is_some_and(|(pr, remote)| pr.eq_ignore_ascii_case(remote));
+    url_repository(url).filter(|_| on_pr_host)
 }
 
 /// A fork from what GitHub said about it, reached the way origin is.
@@ -3377,6 +3391,11 @@ impl Repo {
     /// Detached on purpose. Review only mode has nothing to push, and a branch
     /// would only invite something to try.
     pub fn worktree_for_pr_head(&self, number: i64) -> Result<PathBuf> {
+        self.worktree_for_pr_head_from(number, "origin")
+    }
+
+    /// `worktree_for_pr_head` from the pull request's repository at `remote`.
+    pub fn worktree_for_pr_head_from(&self, number: i64, remote: &str) -> Result<PathBuf> {
         let path = self.worktree_path(&format!("review-{number}"));
         let local_ref = review_ref(number);
         let refspec = format!("+refs/pull/{number}/head:{local_ref}");
@@ -3398,10 +3417,10 @@ impl Repo {
             );
         }
 
-        self.git(&["fetch", "origin", &refspec]).map_err(|e| {
+        self.git(&["fetch", remote, &refspec]).map_err(|e| {
             spar_err!(
                 "could not fetch the head of PR #{number}. {}\nGitHub serves refs/pull/N/head for \
-                 every pull request, so this usually means the number is wrong or `origin` does \
+                 every pull request, so this usually means the number is wrong or `{remote}` does \
                  not point at the repository the PR is on.",
                 e.last_line()
             )
@@ -5455,12 +5474,28 @@ impl Repo {
             }
             (None, PushTarget::Origin) => "--force-with-lease".to_string(),
         };
+        // The URL was built from origin's push URL, which git's `pushInsteadOf`
+        // rules have already rewritten. Pushed to as a URL, a rule could send
+        // it on to another repository, such as the fork. A remote with an
+        // explicit push URL is exempt from those rules.
+        let (url_config, push_url_config);
+        let mut args = Vec::new();
+        let remote = match target {
+            PushTarget::Base { url, .. } => {
+                url_config = format!("remote.spar-push.url={url}");
+                push_url_config = format!("remote.spar-push.pushurl={url}");
+                args.extend(["-c", &url_config, "-c", &push_url_config]);
+                "spar-push"
+            }
+            _ => target.remote(),
+        };
+        args.extend(["push", &lease, remote, &refspec]);
         self.push_retrying(
             cwd,
             target.remote(),
             branch,
             &target.describe(branch),
-            &["push", &lease, target.remote(), &refspec],
+            &args,
             sleep,
         )
     }
@@ -5570,7 +5605,10 @@ impl Repo {
     pub fn pr_push_target(&self, pr: &PrView) -> Option<PushTarget> {
         let origin_url = self.origin_push_url();
         if !pr.is_cross_repository {
-            return same_repository_target(pr, &origin_url, || self.gh_can_only_mean_origin());
+            let fetch_url = self.git_try(&["remote", "get-url", "origin"]);
+            return same_repository_target(pr, &fetch_url, &origin_url, || {
+                self.gh_can_only_mean_origin()
+            });
         }
         // On the pull request's host: `pr_view` asks the remote's, but
         // `viewer_login` asks gh's default host, which can be another account.
@@ -5597,6 +5635,20 @@ impl Repo {
         }
         self.git(&["remote"])
             .is_ok_and(|remotes| remotes.split_whitespace().eq(["origin"]))
+    }
+
+    /// A remote here whose fetch URL names a same-repository pull request's
+    /// repository, to read the pull request from when it cannot be pushed to.
+    pub fn pr_read_remote(&self, pr: &PrView) -> Option<String> {
+        let head = pr_head_repository(pr)?;
+        self.git(&["remote"])
+            .ok()?
+            .split_whitespace()
+            .find(|remote| {
+                let url = self.git_try(&["remote", "get-url", remote]);
+                pr_repository_at(pr, &url).is_some_and(|repo| head.eq_ignore_ascii_case(repo))
+            })
+            .map(str::to_string)
     }
 
     fn wait_for_fork(&self, fork: &Fork) -> Result<()> {
@@ -13945,24 +13997,48 @@ mod tests {
         let upstream = same_repository_pr("https://github.com/example/project/pull/7");
         let fork = "git@github.com:someone/project.git";
         let never = || panic!("a URL that names a repository settles it");
+        let target = |pr: &PrView, url: &str, only_origin: fn() -> bool| {
+            same_repository_target(pr, url, url, only_origin)
+        };
 
         assert_eq!(
             Some(PushTarget::Base {
                 full_name: "example/project".into(),
                 url: "git@github.com:example/project.git".into(),
             }),
-            same_repository_target(&upstream, fork, never)
+            target(&upstream, fork, never)
         );
         assert_eq!(
             Some(PushTarget::Origin),
-            same_repository_target(&upstream, "https://github.com/Example/Project.git", never)
+            target(&upstream, "https://github.com/Example/Project.git", never)
         );
         assert_eq!(
             Some(PushTarget::Origin),
             same_repository_target(
                 &upstream,
+                "https://github.com/example/project",
                 "ssh://git@ssh.github.com:443/example/project",
                 never
+            )
+        );
+        // Origin fetched from the fork is not the pull request's repository,
+        // even when it pushes there, so that repository is reached by URL.
+        assert_eq!(
+            Some(PushTarget::Base {
+                full_name: "example/project".into(),
+                url: "git@github.com:example/project.git".into(),
+            }),
+            same_repository_target(&upstream, fork, "git@github.com:example/project.git", never)
+        );
+        // gh reads an Enterprise pull request from origin's fetch URL, and
+        // origin pushing to GitHub would leave it where it was.
+        assert_eq!(
+            None,
+            same_repository_target(
+                &same_repository_pr("https://ghe.example.com/example/project/pull/7"),
+                "git@ghe.example.com:example/project.git",
+                "git@github.com:example/project.git",
+                || true
             )
         );
         // What GitHub says about the head wins over the address.
@@ -13974,10 +14050,7 @@ mod tests {
         named.head_repository = Some(crate::model::HeadRepository {
             name: "project".into(),
         });
-        assert_eq!(
-            Some(PushTarget::Origin),
-            same_repository_target(&named, fork, never)
-        );
+        assert_eq!(Some(PushTarget::Origin), target(&named, fork, never));
 
         // Neither a local origin, an address with no repository in it, nor a
         // remote on another host says where the branch is, so origin is only
@@ -13990,11 +14063,8 @@ mod tests {
             (&enterprise, fork),
             (&upstream, "git@work:example/project.git"),
         ] {
-            assert_eq!(
-                Some(PushTarget::Origin),
-                same_repository_target(pr, origin, || true)
-            );
-            assert_eq!(None, same_repository_target(pr, origin, || false));
+            assert_eq!(Some(PushTarget::Origin), target(pr, origin, || true));
+            assert_eq!(None, target(pr, origin, || false));
         }
     }
 
@@ -14071,6 +14141,16 @@ mod tests {
             },
             target
         );
+        assert_eq!(Some("upstream".to_string()), repo.pr_read_remote(&pr));
+        // A rule that would send a push to upstream's URL on to the fork.
+        test_git(
+            repo.root(),
+            &[
+                "config",
+                &format!("url.git@github.com:{}.pushInsteadOf", fork.display()),
+                &format!("git@github.com:{}", upstream.display()),
+            ],
+        );
         let (path, branch) = repo.worktree_for_pr(&pr, &target).unwrap();
         std::fs::write(path.join("fix.txt"), "answered a comment\n").unwrap();
         test_git(&path, &["add", "."]);
@@ -14123,6 +14203,7 @@ mod tests {
         let pr = same_repository_pr("https://github.com/example/project/pull/7");
 
         assert_eq!(None, repo.pr_push_target(&pr));
+        assert_eq!(None, repo.pr_read_remote(&pr));
     }
 
     #[cfg(unix)]

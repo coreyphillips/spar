@@ -1952,10 +1952,29 @@ fn spar_with_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (bool, Stri
     )
 }
 
+/// What a fake gh says for the checkout's GitHub repository unless its script
+/// answers `repo view --json url` itself. spar asks before any `gh api` call
+/// that names the repository through `{owner}/{repo}`, for the host.
+#[cfg(unix)]
+const FAKE_REPO_URL: &str = r#"if [ "$*" = "repo view --json url --jq .url" ]; then
+  printf 'https://github.com/example/project\n'
+  exit 0
+fi
+"#;
+
 #[cfg(unix)]
 fn executable(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
 
+    let body = match body.strip_prefix("#!/bin/sh\n") {
+        Some(rest)
+            if path.file_name() == Some("gh".as_ref())
+                && !body.contains("repo view --json url") =>
+        {
+            format!("#!/bin/sh\n{FAKE_REPO_URL}{rest}")
+        }
+        _ => body.to_string(),
+    };
     std::fs::write(path, body).unwrap();
     let mut permissions = std::fs::metadata(path).unwrap().permissions();
     permissions.set_mode(0o755);
@@ -2152,8 +2171,9 @@ exit 1
 }
 
 /// PR #42 is on `someone`'s fork on an Enterprise host, and gh's default host
-/// is signed in as another account. Origin is a `file://` URL so the fork's
-/// URL, built from origin's, reaches a local bare repository.
+/// is signed in as another account and has no #42 in a repository of that
+/// name. Origin is a `file://` URL so the fork's URL, built from origin's,
+/// reaches a local bare repository.
 #[cfg(unix)]
 #[test]
 fn resume_checks_fork_ownership_on_the_pull_requests_host() {
@@ -2190,9 +2210,12 @@ fn resume_checks_fork_ownership_on_the_pull_requests_host() {
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
   "api user --hostname ghe.example.com --jq .login") printf 'someone\n' ;;
   "api user --jq .login") printf 'default-account\n' ;;
   "pr view 42 "*) printf '%s\n' '{{"number":42,"url":"https://ghe.example.com/example/project/pull/42","title":"Fork PR","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":true,"headRepositoryOwner":{{"login":"someone"}},"headRepository":{{"name":"project"}}}}' ;;
+  "api repos/{{owner}}/{{repo}}/issues/42 "*"--hostname ghe.example.com") printf 'pr\n' ;;
+  "api repos/{{owner}}/{{repo}}/issues/42 "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
   "api "*) printf 'pr\n' ;;
   *) printf '[]\n' ;;
 esac
@@ -2243,6 +2266,48 @@ esac
         calls.contains("api user --hostname ghe.example.com --jq .login"),
         "{calls}"
     );
+}
+
+/// gh cannot say which host holds the checkout's repository, and its default
+/// host would answer for #42. Classifying there could pick up an unrelated
+/// item, so resume stops before asking it.
+#[cfg(unix)]
+#[test]
+fn an_unknown_repository_host_is_not_read_as_a_missing_item() {
+    let fx = repo("unknown-repository-host");
+    let log = fx.dir.join("gh.log");
+    let gh = format!(
+        r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  "repo view --json url --jq .url") printf 'HTTP 502: Bad Gateway\n' >&2; exit 1 ;;
+  *) printf 'pr\n' ;;
+esac"#,
+        log.display()
+    );
+    let (config, path) = brainstorm_commands(&fx, "", "", &gh);
+
+    let (ok, out, err) = spar_with_env(
+        &[
+            "resume",
+            "42",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &[("PATH", path.as_str())],
+    );
+
+    let said = format!("{out}{err}");
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("could not tell which GitHub host holds this repository"),
+        "{said}"
+    );
+    assert!(!said.contains("no issue or pull request"), "{said}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("issues/42"), "{calls}");
 }
 
 /// `spar <args>` against PR #70, which closes `links`, where #42 is an issue

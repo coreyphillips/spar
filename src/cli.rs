@@ -552,7 +552,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 items
             };
             let sorted = classify(&repo, &numbers)?;
-            let mut targets = sorted.prs.clone();
+            let mut targets = sorted.prs;
             let mut results = Vec::new();
             let mut unresolved = Vec::new();
             for number in sorted.issues {
@@ -575,31 +575,31 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 unresolved.push(number);
             }
             for number in targets {
-                // A named pull request that also closes another issue would be
-                // reviewed against that one's requirements instead, and a
-                // verdict on those can satisfy a merge gate for the issue asked
-                // about. Read right before its review, not once for the batch,
-                // so a link added while earlier reviews ran is still seen.
-                if sorted.prs.contains(&number) {
-                    let held = issues_covered_by(&repo, &unresolved, &[number])
-                        .map(|covered| named_issues_on(number, &unresolved, &covered));
-                    let why = match held {
-                        Ok(held) if held.is_empty() => None,
-                        Ok(held) => Some(format!(
-                            "not reviewed: the pull request lookup failed for {}, which it closes",
-                            held.iter()
-                                .map(|n| format!("#{n}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )),
-                        Err(e) => Some(format!(
-                            "not reviewed: could not read which issues it closes: {e}"
-                        )),
-                    };
-                    if let Some(why) = why {
-                        results.push(not_reviewed(number, format!("PR #{number}"), why));
-                        continue;
-                    }
+                // A pull request that also closes an unresolved issue would be
+                // reviewed against another issue's requirements, and a verdict
+                // on those can satisfy a merge gate for the one asked about.
+                // That holds for one found through another named issue as much
+                // as for one named outright. Read right before its review, not
+                // once for the batch, so a link added while earlier reviews ran
+                // is still seen.
+                let held = issues_covered_by(&repo, &unresolved, &[number])
+                    .map(|covered| named_issues_on(number, &unresolved, &covered));
+                let why = match held {
+                    Ok(held) if held.is_empty() => None,
+                    Ok(held) => Some(format!(
+                        "not reviewed: the pull request lookup failed for {}, which it closes",
+                        held.iter()
+                            .map(|n| format!("#{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    Err(e) => Some(format!(
+                        "not reviewed: could not read which issues it closes: {e}"
+                    )),
+                };
+                if let Some(why) = why {
+                    results.push(not_reviewed(number, format!("PR #{number}"), why));
+                    continue;
                 }
                 results.push(if recheck {
                     let mode = review_only::RecheckMode {

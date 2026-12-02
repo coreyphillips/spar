@@ -223,6 +223,8 @@ fn review_inner(
         let note = checkout_note(pr_number, settled, &head);
         return put_away(repo, pr_number, &work_dir, state, note);
     }
+    // Before the checkpoint: resolving the base may fetch it.
+    let base_ref = comparable_base(repo, &work_dir, pr_number, &base)?;
     let checkpoint = repo.worktree_checkpoint(&work_dir)?;
     let outcome = run_phases(
         agents,
@@ -230,6 +232,7 @@ fn review_inner(
         repo,
         &pr,
         &base,
+        &base_ref,
         &work_dir,
         &checkpoint,
         &mut state,
@@ -253,6 +256,23 @@ fn review_inner(
     Ok(state)
 }
 
+/// The ref both reviewers diff against, once it is known their diff can work.
+/// The ref, not the bare branch name: in a linked worktree the local branch is
+/// whatever the primary checkout last had.
+///
+/// Settled before either reviewer starts. A reviewer whose diff failed can
+/// still answer with no findings, and under `--verdict` that is an approval of
+/// code neither one read.
+fn comparable_base(repo: &Repo, work_dir: &Path, pr: i64, base: &str) -> Result<String> {
+    crate::review::comparable_base(
+        repo,
+        work_dir,
+        pr,
+        base,
+        &format!("PR #{pr} was not reviewed, and nothing was posted to it."),
+    )
+}
+
 /// What a review read and how it was asked to post, for the record it leaves.
 #[derive(Debug, Clone, Copy)]
 struct Reviewed<'a> {
@@ -269,6 +289,7 @@ fn run_phases(
     repo: &Repo,
     pr: &PrView,
     base: &str,
+    base_ref: &str,
     work_dir: &Path,
     checkpoint: &WorktreeCheckpoint,
     state: &mut IssueRun,
@@ -280,15 +301,12 @@ fn run_phases(
         pr.number,
         names_of(agents)
     );
-    // The ref spar compares against, not the bare branch name: in a linked
-    // worktree the local branch is whatever the primary checkout last had.
-    let base_ref = repo.base_ref(work_dir, base);
     let context = context_for(cfg, repo, pr, reviewed.issue);
     let prompt = fill(
         REVIEW_ONLY_PROMPT,
         &[
             ("{number}", &pr.number.to_string()),
-            ("{base}", &base_ref),
+            ("{base}", base_ref),
             ("{title}", &pr.title),
             ("{context}", &context),
         ],
@@ -296,7 +314,7 @@ fn run_phases(
 
     let reviews = concurrently(agents, |a| {
         let effort = a.effort(cfg, Call::Review(1)).about(pr.number);
-        a.review_alongside::<Review>(&base_ref, &prompt, &schema::review(), work_dir, &effort)
+        a.review_alongside::<Review>(base_ref, &prompt, &schema::review(), work_dir, &effort)
     });
 
     let mut by_agent: Vec<(String, Vec<Finding>)> = Vec::new();
@@ -1568,12 +1586,15 @@ fn recheck_inner(
         let note = checkout_note(pr_number, current, &head);
         return put_away(repo, pr_number, &work_dir, state, note);
     }
-    // Before the checkpoint: finding the recorded commit may fetch it.
+    // Before the checkpoint: finding the recorded commit and resolving the
+    // base may each fetch.
+    let base_ref = comparable_base(repo, &work_dir, pr_number, &base)?;
     let delta = delta_since(repo, &work_dir, &record.head);
     let checkpoint = repo.worktree_checkpoint(&work_dir)?;
     let look = Look {
         pr: &pr,
         base: &base,
+        base_ref: &base_ref,
         work_dir: &work_dir,
         checkpoint: &checkpoint,
         record: &record,
@@ -1769,6 +1790,8 @@ fn delta_since(repo: &Repo, work_dir: &Path, recorded: &str) -> Delta {
 struct Look<'a> {
     pr: &'a PrView,
     base: &'a str,
+    /// What the reviewers diff against, from `comparable_base`.
+    base_ref: &'a str,
     work_dir: &'a Path,
     checkpoint: &'a WorktreeCheckpoint,
     record: &'a ReviewRecord,
@@ -1788,12 +1811,11 @@ fn recheck_phases(
     state: &mut IssueRun,
 ) -> Result<()> {
     let pr = look.pr;
-    let base_ref = repo.base_ref(look.work_dir, look.base);
     let fence = Fence::new();
     let earlier: Vec<RecordedFinding> = look.record.open_points().cloned().collect();
     let prompt = recheck_prompt(
         pr,
-        &base_ref,
+        look.base_ref,
         &context_for(cfg, repo, pr, None),
         look.delta,
         &earlier,
@@ -1809,7 +1831,7 @@ fn recheck_phases(
     let answers = concurrently(agents, |a| {
         let effort = a.effort(cfg, Call::Recheck).about(pr.number);
         a.review_alongside::<RecheckDoc>(
-            &base_ref,
+            look.base_ref,
             &prompt,
             &schema::recheck(),
             look.work_dir,

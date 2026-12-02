@@ -10842,6 +10842,51 @@ esac"#;
     }
 }
 
+/// A deferred comment that an open Enterprise issue already covers is added to
+/// that issue. The duplicate check before the comment read gh's default host,
+/// where the issue does not exist, so the comment was never added.
+#[test]
+#[cfg(unix)]
+fn checkin_adds_a_deferred_comment_to_an_enterprise_issue_on_its_own_host() {
+    let gh = r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "api repos/{owner}/{repo}/issues/9 --jq "*"--hostname ghe.example.com") printf 'issue\n' ;;
+  "issue view 9 "*) printf '%s\n' '{"number":9,"title":"Retries","body":"","url":"https://ghe.example.com/example/project/issues/9","state":"OPEN","labels":[],"comments":[]}' ;;
+  "pr list "*) printf '[]\n' ;;
+  "issue list --state all "*) printf '[]\n' ;;
+  "issue list --state open "*) printf '%s\n' '[{"number":42,"title":"Backoff never grows","url":"https://ghe.example.com/example/project/issues/42","body":"Seen once.","state":"OPEN"}]' ;;
+  "issue comment "*) printf 'https://ghe.example.com/example/project/issues/1#issuecomment-1\n' ;;
+  *"--hostname ghe.example.com"*)
+    case "$*" in
+      "api user "*) printf 'viewer\n' ;;
+      "api --paginate repos/{owner}/{repo}/issues/9/comments "*) printf '%s\n' '[{"id":501,"user":{"login":"bob","type":"User"},"author_association":"MEMBER","body":"The backoff never grows past one second.","created_at":"2026-10-20T10:00:00Z","html_url":"https://ghe.example.com/example/project/issues/9#issuecomment-501"}]' ;;
+      "api --paginate "*) printf '[]\n' ;;
+      *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+    esac ;;
+  *) printf 'HTTP 404: Not Found\n' >&2; exit 1 ;;
+esac"#;
+    let l = Listening::new(
+        "checkinghedefer",
+        r#"{"verdicts":[{"ref_id":"c1","ask":"defer","request":"backoff never grows","reasoning":"a separate defect","unambiguous":true,"new_issue_title":"Backoff never grows","new_issue_body":"The backoff stays at one second after every retry, measured over ten attempts."}]}"#,
+        r#"{"checks":[{"ref_id":"c1","agrees":true,"ask":"defer","unambiguous":true,"reasoning":"separate"}]}"#,
+        gh,
+    );
+
+    let (ok, out, log) = l.command("checkin", &["9"], &[]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(out.contains("added to #42"), "{out}\n{log}");
+    assert!(
+        log.contains(
+            "api --paginate repos/{owner}/{repo}/issues/42/comments --hostname ghe.example.com"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("issue comment 42 --body"), "{log}");
+}
+
 // ---------------------------------------------------------------------------
 // Answering what an issue asks of you
 // ---------------------------------------------------------------------------

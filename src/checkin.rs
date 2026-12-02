@@ -1078,7 +1078,7 @@ fn act(
             println!("\n[would file] {title}\n{body}\n");
             continue;
         }
-        match crate::review::file_as_issue(repo, &title, &body) {
+        match crate::review::file_as_issue_on(repo, &title, &body, Some(host)) {
             Ok(filed) => {
                 log!("  {}", filed.describe(&title));
                 item.filed = filed.url().map(str::to_string);

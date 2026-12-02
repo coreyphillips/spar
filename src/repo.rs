@@ -4033,6 +4033,31 @@ impl Repo {
         bail!("neither origin/{base} nor local branch {base} resolves to a commit.{fetch_error}")
     }
 
+    /// Whether `base_ref` and `head` have a common ancestor, which a three-dot
+    /// diff between them needs.
+    ///
+    /// A shallow clone can hold both tips without the history joining them, so
+    /// both resolving does not mean they can be compared.
+    pub(crate) fn shares_history_checked(
+        &self,
+        cwd: &Path,
+        base_ref: &str,
+        head: &str,
+    ) -> Result<bool> {
+        let argv = git_without_maintenance_argv(&["merge-base", base_ref, head]);
+        let out = proc::exec(&argv, &self.git_opts(Some(cwd), false))?;
+        match out.code {
+            0 if !out.stdout.trim().is_empty() => Ok(true),
+            1 => Ok(false),
+            _ => Err(spar_err!("{}", proc::failure_message(&argv, &out))),
+        }
+    }
+
+    pub(crate) fn is_shallow_checked(&self, cwd: &Path) -> Result<bool> {
+        let out = self.git_at(Some(cwd), &["rev-parse", "--is-shallow-repository"])?;
+        Ok(out.trim() == "true")
+    }
+
     fn exact_commit_ref_exists(&self, cwd: &Path, refname: &str) -> Result<bool> {
         Ok(self.exact_ref_exists_checked(cwd, refname)? && self.rev_exists(cwd, refname))
     }

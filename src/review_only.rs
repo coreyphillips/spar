@@ -908,7 +908,7 @@ fn finish(
             return Ok(());
         }
         Ok(None) if reviewed.opts.verdict || !inline.comments.is_empty() => repo.submit_review(
-            pr.number,
+            pr,
             verdict,
             &brief,
             &comment,
@@ -1918,14 +1918,7 @@ fn recheck_phases(
             hold_back(repo, state, pr.number, &body, look.head, &now);
             return Ok(());
         }
-        Ok(None) => repo.submit_review(
-            pr.number,
-            verdict,
-            &brief,
-            &body,
-            look.head,
-            &inline.comments,
-        ),
+        Ok(None) => repo.submit_review(pr, verdict, &brief, &body, look.head, &inline.comments),
         Err(e) => Err(e),
     };
     match posted {

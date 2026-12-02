@@ -5781,10 +5781,10 @@ impl Repo {
 
     /// The host gh resolves this checkout's GitHub repository to.
     ///
-    /// `gh api` fills `{owner}` and `{repo}` from the remotes but sends the
-    /// request to gh's default host, so a call naming this repository that way
-    /// needs this as `--hostname`. A failure is an error rather than the
-    /// default host, which could answer for a different repository.
+    /// `gh api` fills `{owner}` and `{repo}` from `GH_REPO` or the remotes but
+    /// sends the request to gh's default host, so a call naming this repository
+    /// that way needs this as `--hostname`. A failure is an error rather than
+    /// the default host, which could answer for a different repository.
     fn github_host(&self) -> Result<&str> {
         if let Some(host) = self.host.get() {
             return Ok(host);
@@ -5792,9 +5792,13 @@ impl Repo {
         let unknown = |said: &str| {
             spar_err!("could not tell which GitHub host holds this repository. {said}")
         };
-        let url = self
-            .gh(&["repo", "view", "--json", "url", "--jq", ".url"])
-            .map_err(|e| unknown(e.last_line()))?;
+        // `gh repo view` ignores `GH_REPO` unless it is named.
+        let named = std::env::var("GH_REPO").unwrap_or_default();
+        let mut args = vec!["repo", "view", "--json", "url", "--jq", ".url"];
+        if !named.is_empty() {
+            args.push(&named);
+        }
+        let url = self.gh(&args).map_err(|e| unknown(e.last_line()))?;
         let host = host_of(&url)
             .ok_or_else(|| unknown(url.trim()))?
             .to_string();
@@ -6019,10 +6023,14 @@ impl Repo {
                 host,
             ])
             .map_err(|e| {
-                spar_err!(
-                    "no issue or pull request #{number} in this repository. {}",
-                    e.last_line()
-                )
+                let said = e.last_line();
+                if said.contains("HTTP 404") {
+                    spar_err!("no issue or pull request #{number} in this repository. {said}")
+                } else {
+                    spar_err!(
+                        "could not tell whether #{number} is an issue or a pull request. {said}"
+                    )
+                }
             })?;
         match text.trim() {
             "pr" => Ok(ItemKind::Pr),

@@ -2310,6 +2310,55 @@ esac"#,
     assert!(!calls.contains("issues/42"), "{calls}");
 }
 
+/// `GH_REPO` names the repository, and no remote points at a GitHub host.
+/// `gh api` takes `{owner}/{repo}` from `GH_REPO`, so its host comes from there
+/// too.
+#[cfg(unix)]
+#[test]
+fn the_repository_host_follows_gh_repo() {
+    let fx = repo("gh-repo-host");
+    let log = fx.dir.join("gh.log");
+    let gh = format!(
+        r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  "repo view --json url --jq .url ghe.example.com/example/project") printf 'https://ghe.example.com/example/project\n' ;;
+  "repo view --json url --jq .url") printf 'none of the git remotes configured for this repository point to a known GitHub host.\n' >&2; exit 1 ;;
+  *) printf 'pr\n' ;;
+esac"#,
+        log.display()
+    );
+    let (config, path) = brainstorm_commands(&fx, "", "", &gh);
+
+    let (_, out, err) = spar_with_env(
+        &[
+            "resume",
+            "42",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &[
+            ("PATH", path.as_str()),
+            ("GH_REPO", "ghe.example.com/example/project"),
+        ],
+    );
+
+    let said = format!("{out}{err}");
+    assert!(
+        !said.contains("could not tell which GitHub host holds this repository"),
+        "{said}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|c| c.contains("issues/42") && c.ends_with("--hostname ghe.example.com")),
+        "{calls}"
+    );
+}
+
 /// `spar <args>` against PR #70, which closes `links`, where #42 is an issue
 /// and every local issue reads as "Requirements of local issue N". Returns
 /// every prompt the reviewers were given, and the run's output. Each reviewer

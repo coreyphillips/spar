@@ -7699,6 +7699,89 @@ fn review_with_verdict_submits_a_formal_approval_and_leaves_a_record() {
     assert_eq!(20, record.reviewed_at.len(), "{}", record.reviewed_at);
 }
 
+/// `spar review 42 70 --verdict` with clean reviewers, where PR #70 closes
+/// `links` and every open pull request lookup fails. With `reachable` the
+/// repository probe answers, so the lookup is an error. Without it the lookup
+/// comes back unavailable. Returns success, the output, and the gh log.
+#[cfg(unix)]
+fn review_after_a_failed_lookup(tag: &str, links: &str, reachable: bool) -> (bool, String, String) {
+    let fx = repo(tag);
+    git(
+        &fx.work,
+        &["push", "-q", "origin", "HEAD:refs/pull/70/head"],
+    );
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    let probe = if reachable {
+        r#"printf '{"name":"project"}\n'"#
+    } else {
+        "printf 'none of the git remotes configured for this repository point to a known \
+         GitHub host\\n' >&2; exit 1"
+    };
+    let arms = format!(
+        r#"  "api repos/{{owner}}/{{repo}}/issues/42") printf 'issue\n' ;;
+  "pr list") printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1 ;;
+  "repo view") {probe} ;;
+  "issue view") printf '{{"number":%s,"title":"Issue %s","body":"Requirements of local issue %s","state":"OPEN","labels":[],"url":"https://github.com/example/project/issues/%s"}}\n' "$3" "$3" "$3" "$3" ;;
+  *) printf 'unexpected gh call"#
+    );
+    let gh = review_gh(70, &head, "someone-else")
+        .replace(
+            r#""closingIssuesReferences":[]"#,
+            &format!(r#""closingIssuesReferences":{links}"#),
+        )
+        .replace("  *) printf 'unexpected gh call", &arms);
+    review_run(
+        &fx,
+        &["42", "70", "--verdict"],
+        CLEAN_REVIEW,
+        CLEAN_REVIEW,
+        &gh,
+    )
+}
+
+/// PR #70 also closes #41, which it lists first, so a review would be against
+/// #41's requirements and its approval could pass a merge gate for #42.
+#[cfg(unix)]
+#[test]
+fn a_named_pr_closing_an_issue_whose_lookup_failed_gets_no_verdict() {
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"},{"number":42,"url":"https://github.com/example/project/issues/42"}]"#;
+    for (tag, reachable) in [
+        ("reviewlookuperror", true),
+        ("reviewlookupunavailable", false),
+    ] {
+        let (ok, out, log) = review_after_a_failed_lookup(tag, links, reachable);
+
+        assert!(!ok, "{out}");
+        assert!(!submitted_a_review(&log), "{log}");
+        assert!(!log.contains("pr comment"), "{log}");
+        assert!(out.contains("#42    error"), "{out}");
+        assert!(out.contains("#70    error"), "{out}");
+        assert!(
+            out.contains("not reviewed: the pull request lookup failed for #42, which it closes"),
+            "{out}"
+        );
+    }
+}
+
+/// A pull request that does not close the issue is reviewed as asked, and the
+/// run still fails for the issue it could not look up.
+#[cfg(unix)]
+#[test]
+fn a_failed_issue_lookup_fails_the_review_run() {
+    let links = r#"[{"number":41,"url":"https://github.com/example/project/issues/41"}]"#;
+    for (tag, reachable) in [
+        ("reviewlookuperrorother", true),
+        ("reviewlookupunavailableother", false),
+    ] {
+        let (ok, out, log) = review_after_a_failed_lookup(tag, links, reachable);
+
+        assert!(!ok, "{out}");
+        assert!(submitted_a_review(&log), "{log}");
+        assert!(out.contains("#42    error"), "{out}");
+        assert!(out.contains("#70    clean"), "{out}");
+    }
+}
+
 /// Both reviewers share one checkout and run at the same time. One wrote a
 /// repro test, ran it and deleted it, and the other finished while it was
 /// still there: the one that finished first was blamed for a file it never

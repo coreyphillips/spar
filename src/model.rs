@@ -221,9 +221,9 @@ string_enum! {
         Split = "split",
         /// Split: read, and left as one piece.
         Whole = "whole",
-        /// Review only: the head moved while it was read, or GitHub had not
-        /// caught up with a push yet, so nothing was posted. It runs again on
-        /// the new head.
+        /// Review only: the head moved or the pull request was retargeted
+        /// while it was read, or GitHub had not caught up with a push yet, so
+        /// nothing was posted. It runs again on what the pull request is now.
         Moved = "moved",
     }
 }

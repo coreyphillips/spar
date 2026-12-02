@@ -984,7 +984,12 @@ This is the only command whose input is written by a third party and whose
 output is a `git push`, so it is worth saying exactly what the layers are.
 
 - `checkin_trust = "write"` by default. Everybody is answered in words; only
-  somebody GitHub says can write to this repository can cause a commit. On a
+  somebody GitHub says can write to this repository can cause a commit. Their
+  association (`OWNER`, `MEMBER`, `COLLABORATOR`) is not enough on its own,
+  since an organization member with the Read role is a `MEMBER` too: before a
+  commit, spar asks GitHub for the role of everybody in the thread, and a
+  comment from anybody whose role cannot push, or cannot be read, is answered
+  in words. On a
   repository you do not own, the author of a pull request is a `CONTRIBUTOR` on
   their own PR, so set `checkin_trust = "anyone"` or pass `--any-author` if you
   are answering your own contributors. Every comment the gate holds back is

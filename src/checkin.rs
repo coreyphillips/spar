@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::agent::{self, Agent};
 use crate::comments::{self, Gathered, Pending};
-use crate::config::{Call, Config, PrComments, Trust};
+use crate::config::{Access, Call, Config, PrComments, Trust};
 use crate::error::Result;
 use crate::model::{
     Answered, Ask, CheckDoc, CheckinDoc, CommentCheck, CommentVerdict, Dispute, FixReport,
@@ -293,7 +293,17 @@ pub fn unmade(
 ///
 /// Returns the reason alongside the downgraded verdict, because a reply that
 /// says "this is right and I did not do it" is only useful with the because.
-pub fn allowed(ask: Ask, p: &Pending, mode: &Mode, can_push: bool) -> (Ask, Option<String>) {
+///
+/// `access_of` asks GitHub what one login's role on the repository allows. It
+/// is only called under `checkin_trust = "write"`, for a change every other
+/// test here has already let through.
+pub fn allowed(
+    ask: Ask,
+    p: &Pending,
+    mode: &Mode,
+    can_push: bool,
+    access_of: &mut dyn FnMut(&str) -> Access,
+) -> (Ask, Option<String>) {
     if ask != Ask::Implement {
         return (ask, None);
     }
@@ -321,14 +331,29 @@ pub fn allowed(ask: Ask, p: &Pending, mode: &Mode, can_push: bool) -> (Ask, Opti
             Some("the branch is on a fork, so spar cannot push to it".into()),
         );
     }
-    if !mode.trust.may_act_on(&p.gate_association) {
-        return (
-            Ask::Answer,
-            Some(format!(
-                "@{} cannot write to this repository, and checkin_trust is \"write\"",
-                p.gate_author
-            )),
-        );
+    let cannot_write = |login: &str| {
+        format!("@{login} cannot write to this repository, and checkin_trust is \"write\"")
+    };
+    // The association settles most strangers without asking GitHub anything.
+    if !mode.trust.admits(&p.gate_association) {
+        return (Ask::Answer, Some(cannot_write(&p.gate_author)));
+    }
+    if mode.trust == Trust::Write {
+        let authors = std::iter::once(&p.gate_author).chain(&p.gate_authors);
+        for login in authors {
+            let access = access_of(login);
+            if mode.trust.may_act_on(&p.gate_association, access) {
+                continue;
+            }
+            let why = match access {
+                Access::Unknown => format!(
+                    "spar could not confirm that @{login} can write to this repository, and \
+                     checkin_trust is \"write\""
+                ),
+                _ => cannot_write(login),
+            };
+            return (Ask::Answer, Some(why));
+        }
     }
     (ask, None)
 }
@@ -1016,6 +1041,12 @@ fn act(
     repo.require_unchanged_worktree(work_dir, read_phase_checkpoint, "read-only check-in phase")?;
 
     // -- settle -----------------------------------------------------------
+    let mut access: std::collections::HashMap<String, Access> = Default::default();
+    let mut access_of = |login: &str| {
+        *access
+            .entry(login.to_lowercase())
+            .or_insert_with(|| repo.access_of(login, host))
+    };
     let mut items: Vec<Settled> = Vec::new();
     for p in &pending {
         let Some(verdict) = verdicts
@@ -1033,7 +1064,7 @@ fn act(
             .map(|c| c.reasoning.clone());
         let decided = settle(verdict, check);
         item.parked = decided != verdict.ask && check.is_some_and(|c| !c.agrees);
-        let (ask, blocked) = allowed(decided, p, mode, can_push);
+        let (ask, blocked) = allowed(decided, p, mode, can_push, &mut access_of);
         item.ask = ask;
         if item.blocked.is_none() {
             item.blocked = blocked.or_else(|| unmade(verdict, check, decided));
@@ -1659,6 +1690,7 @@ mod tests {
             association: association.into(),
             gate_author: "alice".into(),
             gate_association: association.into(),
+            gate_authors: vec!["alice".into()],
             body: "@alice: add a null check".into(),
             file: Some("src/x.rs".into()),
             line: Some(91),
@@ -1667,6 +1699,10 @@ mod tests {
             at: "2026-01-02T03:04:05Z".into(),
             automated: false,
         }
+    }
+
+    fn writes(_: &str) -> Access {
+        Access::Write
     }
 
     fn mode() -> Mode {
@@ -1813,7 +1849,13 @@ mod tests {
     fn an_untrusted_authors_comment_is_answered_but_never_acted_on() {
         let m = mode();
         for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
-            let (ask, why) = allowed(Ask::Implement, &pending(association, true), &m, true);
+            let (ask, why) = allowed(
+                Ask::Implement,
+                &pending(association, true),
+                &m,
+                true,
+                &mut writes,
+            );
             assert_eq!(Ask::Implement, ask, "{association}");
             assert!(why.is_none());
         }
@@ -1825,7 +1867,13 @@ mod tests {
             "NONE",
             "",
         ] {
-            let (ask, why) = allowed(Ask::Implement, &pending(association, true), &m, true);
+            let (ask, why) = allowed(
+                Ask::Implement,
+                &pending(association, true),
+                &m,
+                true,
+                &mut writes,
+            );
             assert_eq!(Ask::Answer, ask, "{association} reached the fix pass");
             assert!(why.is_some(), "{association} was downgraded with no reason");
         }
@@ -1836,8 +1884,86 @@ mod tests {
         };
         assert_eq!(
             Ask::Implement,
-            allowed(Ask::Implement, &pending("NONE", true), &anyone, true).0
+            allowed(
+                Ask::Implement,
+                &pending("NONE", true),
+                &anyone,
+                true,
+                &mut writes
+            )
+            .0
         );
+    }
+
+    /// An organization member with the Read role is MEMBER on every comment,
+    /// so the association cannot be what lets a comment become a commit. Their
+    /// role on the repository has to be confirmed, and a comment whose author
+    /// cannot be confirmed is still answered in words.
+    #[test]
+    fn a_member_without_write_access_is_answered_but_never_acted_on() {
+        assert!(!Trust::Write.may_act_on("MEMBER", Access::Below));
+        assert!(!Trust::Write.may_act_on("MEMBER", Access::Unknown));
+        assert!(Trust::Write.may_act_on("MEMBER", Access::Write));
+        assert!(!Trust::Write.may_act_on("NONE", Access::Write));
+        assert!(Trust::Anyone.may_act_on("NONE", Access::Below));
+
+        let m = mode();
+        for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
+            let p = pending(association, true);
+            let (ask, why) = allowed(Ask::Implement, &p, &m, true, &mut |_| Access::Below);
+            assert_eq!(
+                Ask::Answer,
+                ask,
+                "{association} with Read reached the fix pass"
+            );
+            assert_eq!(
+                Some("@alice cannot write to this repository, and checkin_trust is \"write\""),
+                why.as_deref()
+            );
+
+            let (ask, why) = allowed(Ask::Implement, &p, &m, true, &mut |_| Access::Unknown);
+            assert_eq!(
+                Ask::Answer,
+                ask,
+                "{association} reached the fix pass unconfirmed"
+            );
+            assert!(why
+                .unwrap()
+                .contains("could not confirm that @alice can write"));
+        }
+
+        // Every author in the thread, not only the least privileged by
+        // association: two members can hold different roles.
+        let mut thread = pending("MEMBER", true);
+        thread.gate_authors = vec!["alice".into(), "bob".into()];
+        let mut asked = Vec::new();
+        let (ask, why) = allowed(Ask::Implement, &thread, &m, true, &mut |login| {
+            asked.push(login.to_string());
+            if login == "bob" {
+                Access::Below
+            } else {
+                Access::Write
+            }
+        });
+        assert_eq!(Ask::Answer, ask);
+        assert!(why.unwrap().starts_with("@bob cannot write"));
+        assert!(asked.contains(&"bob".to_string()), "{asked:?}");
+
+        // Nobody is asked about when the setting does not care, or when
+        // nothing would be written anyway.
+        let mut never = |login: &str| -> Access { panic!("asked about @{login}") };
+        let anyone = Mode {
+            trust: Trust::Anyone,
+            ..m
+        };
+        assert_eq!(
+            Ask::Implement,
+            allowed(Ask::Implement, &thread, &anyone, true, &mut never).0
+        );
+        let dry = Mode { dry_run: true, ..m };
+        allowed(Ask::Implement, &thread, &dry, true, &mut never);
+        allowed(Ask::Answer, &thread, &m, true, &mut never);
+        allowed(Ask::Implement, &pending("NONE", true), &m, true, &mut never);
     }
 
     /// `push` targets origin/<head>, so on a fork it would create a branch in
@@ -1848,7 +1974,14 @@ mod tests {
         let m = mode();
         assert_eq!(
             Ask::Answer,
-            allowed(Ask::Implement, &pending("OWNER", true), &m, false).0
+            allowed(
+                Ask::Implement,
+                &pending("OWNER", true),
+                &m,
+                false,
+                &mut writes
+            )
+            .0
         );
         let quiet = Mode {
             reply_only: true,
@@ -1856,11 +1989,21 @@ mod tests {
         };
         assert_eq!(
             Ask::Answer,
-            allowed(Ask::Implement, &pending("OWNER", true), &quiet, true).0
+            allowed(
+                Ask::Implement,
+                &pending("OWNER", true),
+                &quiet,
+                true,
+                &mut writes
+            )
+            .0
         );
         // Everything else passes through untouched: the gate is about writing.
         for ask in [Ask::Decline, Ask::Defer, Ask::Answer, Ask::Nothing] {
-            assert_eq!(ask, allowed(ask, &pending("NONE", true), &m, false).0);
+            assert_eq!(
+                ask,
+                allowed(ask, &pending("NONE", true), &m, false, &mut writes).0
+            );
         }
     }
 
@@ -2032,7 +2175,13 @@ mod tests {
     fn a_dry_run_judges_the_comment_and_changes_nothing() {
         let m = mode();
         for quiet in [Mode { dry_run: true, ..m }, Mode { posts: false, ..m }] {
-            let (ask, why) = allowed(Ask::Implement, &pending("OWNER", true), &quiet, true);
+            let (ask, why) = allowed(
+                Ask::Implement,
+                &pending("OWNER", true),
+                &quiet,
+                true,
+                &mut writes,
+            );
             assert_eq!(Ask::Answer, ask, "an agreed change reached the fix pass");
             assert!(
                 why.is_some(),
@@ -2041,7 +2190,10 @@ mod tests {
             // The judgement itself is untouched: the downgrade is about
             // writing, not about what the agents decided.
             for ask in [Ask::Decline, Ask::Defer, Ask::Answer, Ask::Nothing] {
-                assert_eq!(ask, allowed(ask, &pending("OWNER", true), &quiet, true).0);
+                assert_eq!(
+                    ask,
+                    allowed(ask, &pending("OWNER", true), &quiet, true, &mut writes).0
+                );
             }
         }
     }

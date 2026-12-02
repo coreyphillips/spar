@@ -1266,6 +1266,7 @@ fn review_loop(
         &ctx.work_dir,
         pr,
         &base,
+        &ctx.target,
         &format!("PR #{pr} was not reviewed or merged."),
     )?;
     // Never the agent that made the last commit, on entry and after every
@@ -1698,14 +1699,17 @@ pub(crate) fn comparable_base(
     work_dir: &Path,
     pr: i64,
     base: &str,
+    target: &PushTarget,
     untouched: &str,
 ) -> Result<String> {
-    let base_ref = repo.resolve_base_ref(work_dir, base).map_err(|e| {
-        e.with_message(format!(
-            "could not resolve `{base}`, the base selected for PR #{pr}: {} {untouched}",
-            e.last_line()
-        ))
-    })?;
+    let base_ref = repo
+        .resolve_base_ref_for(work_dir, base, target)
+        .map_err(|e| {
+            e.with_message(format!(
+                "could not resolve `{base}`, the base selected for PR #{pr}: {} {untouched}",
+                e.last_line()
+            ))
+        })?;
     let shared = repo
         .shares_history_checked(work_dir, &base_ref, "HEAD")
         .map_err(|e| {

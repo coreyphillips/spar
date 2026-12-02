@@ -307,9 +307,10 @@ impl Repo {
 
     /// Submitted review bodies on `host`. There is no thread to reply into, so
     /// these can only ever be answered with a comment on the pull request.
-    /// Nothing when they cannot be read.
-    pub fn pr_reviews(&self, number: i64, host: &str) -> Vec<Value> {
-        submitted_with_a_body(self.pr_reviews_on(number, Some(host)).unwrap_or_default())
+    pub fn pr_reviews(&self, number: i64, host: &str) -> Result<Vec<Value>> {
+        Ok(submitted_with_a_body(
+            self.pr_reviews_on(number, Some(host))?,
+        ))
     }
 
     /// Every submitted review, unfiltered, and an error when GitHub could not
@@ -327,9 +328,15 @@ impl Repo {
 
     /// Inline comments on `host` without their threads. The fallback for a
     /// host where the GraphQL query will not run.
-    pub fn pr_review_comments(&self, number: i64, host: &str) -> Vec<Value> {
+    pub fn pr_review_comments(&self, number: i64, host: &str) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments");
-        parse_comment_pages(&self.gh_try(&["api", "--paginate", &path, "--hostname", host]))
+        crate::repo::try_parse_comment_pages(&self.gh(&[
+            "api",
+            "--paginate",
+            &path,
+            "--hostname",
+            host,
+        ])?)
     }
 
     /// The same on gh's default host, and an error when GitHub could not be
@@ -682,7 +689,7 @@ pub fn gather(repo: &Repo, number: i64, host: &str, pr: bool, seen: &Answered) -
 
     // -- inline threads ---------------------------------------------------
     let threads = if pr {
-        let (threads, degraded) = threads_or_rest(repo, number, host);
+        let (threads, degraded) = threads_or_rest(repo, number, host)?;
         out.degraded = degraded;
         threads
     } else {
@@ -754,12 +761,20 @@ pub fn gather(repo: &Repo, number: i64, host: &str, pr: bool, seen: &Answered) -
     // Neither has a thread, so "answered" is a later comment by the viewer,
     // narrowed by the watermark so one summary comment cannot silently swallow
     // a comment spar never read.
-    let top = repo.issue_comments(number, host);
+    //
+    // A read that fails is an error and not an empty list: an empty list
+    // reports the pull request as having nothing left unanswered.
+    let top = repo
+        .issue_comments(number, host)
+        .map_err(|e| unread(&e, "the comments", number))?;
     let viewer_times = viewer_answer_times(&top, &viewer);
 
     let mut loose: Vec<(String, Pending)> = Vec::new();
     if pr {
-        for review in repo.pr_reviews(number, host) {
+        let reviews = repo
+            .pr_reviews(number, host)
+            .map_err(|e| unread(&e, "the reviews", number))?;
+        for review in reviews {
             if let Some(p) = loose_comment(&review, "review", CommentKind::ReviewSummary, &viewer) {
                 loose.push(p);
             }
@@ -789,10 +804,11 @@ pub fn gather(repo: &Repo, number: i64, host: &str, pr: bool, seen: &Answered) -
 
 /// The review threads, or the inline comments rebuilt into threads when the
 /// GraphQL read fails. True in the second case: nothing is resolved on a
-/// degraded run, since whether a thread is resolved was never read.
-fn threads_or_rest(repo: &Repo, number: i64, host: &str) -> (Vec<RawThread>, bool) {
+/// degraded run, since whether a thread is resolved was never read. An error
+/// only when neither could be read.
+fn threads_or_rest(repo: &Repo, number: i64, host: &str) -> Result<(Vec<RawThread>, bool)> {
     match repo.review_threads(number, Some(host)) {
-        Ok(threads) => (threads, false),
+        Ok(threads) => Ok((threads, false)),
         Err(e) => {
             crate::logging::warn(format!(
                 "could not read whether a thread is resolved on #{number}: {}\nFalling back \
@@ -800,12 +816,21 @@ fn threads_or_rest(repo: &Repo, number: i64, host: &str) -> (Vec<RawThread>, boo
                  and nothing will be resolved on this run.",
                 e.last_line()
             ));
-            (
-                threads_from_rest(&repo.pr_review_comments(number, host)),
-                true,
-            )
+            let rows = repo
+                .pr_review_comments(number, host)
+                .map_err(|e| unread(&e, "the review threads or the inline comments", number))?;
+            Ok((threads_from_rest(&rows), true))
         }
     }
+}
+
+/// `e`, saying which of the comments on #`number` it kept from being read.
+/// The kind is kept, so an interrupted read still stops the run.
+fn unread(e: &crate::error::SparError, what: &str, number: i64) -> crate::error::SparError {
+    e.with_message(format!(
+        "could not read {what} on #{number}: {}",
+        e.last_line()
+    ))
 }
 
 /// Something somebody other than the viewer said on a pull request after a

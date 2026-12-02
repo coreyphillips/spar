@@ -11008,6 +11008,121 @@ esac"#;
     }
 }
 
+/// What gh answers for a read that GitHub failed.
+const BAD_GATEWAY: &str = "printf 'HTTP 502: Bad Gateway\\n' >&2; exit 1";
+
+/// gh for `spar checkin 7` on an open pull request with no comments, with the
+/// shell for each of its comment reads given: the review threads, the inline
+/// comments they fall back to, the reviews, and the top level comments.
+fn checkin_reads_gh(threads: &str, inline: &str, reviews: &str, comments: &str) -> String {
+    format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://github.com/example/project\n' ;;
+  "api repos/{{owner}}/{{repo}}/issues/7 --jq "*) printf 'pr\n' ;;
+  "pr view 7 "*) printf '%s\n' '{{"number":7,"url":"https://github.com/example/project/pull/7","title":"PR 7","body":"","headRefName":"feature-7","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
+  "api user "*) printf 'viewer\n' ;;
+  "api graphql "*) {threads} ;;
+  "api --paginate repos/{{owner}}/{{repo}}/pulls/7/comments "*) {inline} ;;
+  "api --paginate repos/{{owner}}/{{repo}}/pulls/7/reviews "*) {reviews} ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/7/comments "*) {comments} ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    )
+}
+
+const NO_THREADS: &str = r#"printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}'"#;
+const NO_ROWS: &str = "printf '[]\\n'";
+
+/// A top level comments read that failed was read as no comments, so checkin
+/// reported a pull request it never read as having nothing left unanswered,
+/// and exited zero.
+#[test]
+#[cfg(unix)]
+fn checkin_fails_when_the_comments_cannot_be_read() {
+    let l = Listening::refusing(
+        "checkincommentsfail",
+        &checkin_reads_gh(NO_THREADS, NO_ROWS, NO_ROWS, BAD_GATEWAY),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(!ok, "{out}\n{log}");
+    assert!(
+        out.contains("could not read the comments on #7: HTTP 502: Bad Gateway"),
+        "{out}"
+    );
+    assert!(!out.contains("nothing left unanswered"), "{out}");
+    assert_eq!(0, l.agent_calls(), "{out}");
+}
+
+/// The same for the review bodies.
+#[test]
+#[cfg(unix)]
+fn checkin_fails_when_the_reviews_cannot_be_read() {
+    let l = Listening::refusing(
+        "checkinreviewsfail",
+        &checkin_reads_gh(NO_THREADS, NO_ROWS, BAD_GATEWAY, NO_ROWS),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(!ok, "{out}\n{log}");
+    assert!(
+        out.contains("could not read the reviews on #7: HTTP 502: Bad Gateway"),
+        "{out}"
+    );
+    assert!(!out.contains("nothing left unanswered"), "{out}");
+}
+
+/// A host where the GraphQL read fails still has its inline comments read
+/// from REST, and a run that reads them all is a clean one.
+#[test]
+#[cfg(unix)]
+fn checkin_falls_back_to_the_inline_comments_when_the_threads_cannot_be_read() {
+    let l = Listening::refusing(
+        "checkinrestfallback",
+        &checkin_reads_gh(BAD_GATEWAY, NO_ROWS, NO_ROWS, NO_ROWS),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(
+        out.contains("Falling back to the comments endpoint"),
+        "{out}"
+    );
+    assert!(out.contains("#7: nothing left unanswered"), "{out}");
+    assert!(
+        log.contains("api --paginate repos/{owner}/{repo}/pulls/7/comments --hostname github.com"),
+        "{log}"
+    );
+}
+
+/// With both the threads and the inline comments they fall back to
+/// unreadable, nothing inline was read at all.
+#[test]
+#[cfg(unix)]
+fn checkin_fails_when_neither_the_threads_nor_the_inline_comments_can_be_read() {
+    let l = Listening::refusing(
+        "checkinrestfail",
+        &checkin_reads_gh(BAD_GATEWAY, BAD_GATEWAY, NO_ROWS, NO_ROWS),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(!ok, "{out}\n{log}");
+    assert!(
+        out.contains(
+            "could not read the review threads or the inline comments on #7: HTTP 502: Bad \
+             Gateway"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("nothing left unanswered"), "{out}");
+}
+
 /// A deferred comment that an open Enterprise issue already covers is added to
 /// that issue. The duplicate check before the comment read gh's default host,
 /// where the issue does not exist, so the comment was never added.

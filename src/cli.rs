@@ -574,30 +574,33 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 results.push(not_reviewed(number, format!("#{number}"), failed));
                 unresolved.push(number);
             }
-            // A named pull request that also closes another issue would be
-            // reviewed against that one's requirements instead, and a verdict
-            // on those can satisfy a merge gate for the issue asked about.
-            let covered = issues_covered_by(&repo, &unresolved, &sorted.prs)?;
-            targets.retain(|&pr| {
-                let held = named_issues_on(pr, &unresolved, &covered);
-                if held.is_empty() {
-                    return true;
-                }
-                let held = held
-                    .iter()
-                    .map(|n| format!("#{n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                results.push(not_reviewed(
-                    pr,
-                    format!("PR #{pr}"),
-                    format!(
-                        "not reviewed: the pull request lookup failed for {held}, which it closes"
-                    ),
-                ));
-                false
-            });
             for number in targets {
+                // A named pull request that also closes another issue would be
+                // reviewed against that one's requirements instead, and a
+                // verdict on those can satisfy a merge gate for the issue asked
+                // about. Read right before its review, not once for the batch,
+                // so a link added while earlier reviews ran is still seen.
+                if sorted.prs.contains(&number) {
+                    let held = issues_covered_by(&repo, &unresolved, &[number])
+                        .map(|covered| named_issues_on(number, &unresolved, &covered));
+                    let why = match held {
+                        Ok(held) if held.is_empty() => None,
+                        Ok(held) => Some(format!(
+                            "not reviewed: the pull request lookup failed for {}, which it closes",
+                            held.iter()
+                                .map(|n| format!("#{n}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )),
+                        Err(e) => Some(format!(
+                            "not reviewed: could not read which issues it closes: {e}"
+                        )),
+                    };
+                    if let Some(why) = why {
+                        results.push(not_reviewed(number, format!("PR #{number}"), why));
+                        continue;
+                    }
+                }
                 results.push(if recheck {
                     let mode = review_only::RecheckMode {
                         dry_run,

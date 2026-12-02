@@ -11121,6 +11121,36 @@ fn checkin_falls_back_to_the_inline_comments_when_the_threads_cannot_be_read() {
     );
 }
 
+/// The warning before the fallback names gh's failure. A GraphQL read that
+/// fails on a later page leaves the earlier pages on stdout, and the warning
+/// used to print a comment from them in place of the error.
+#[test]
+#[cfg(unix)]
+fn the_rest_fallback_warning_reports_the_error_and_not_a_page_already_read() {
+    let threads = r#"printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"p1"},"nodes":[{"id":"T1","isResolved":false,"viewerCanResolve":true,"path":"src/retry.rs","line":3,"comments":{"totalCount":1,"nodes":[{"id":"c1","databaseId":1,"body":"private review feedback","createdAt":"2026-10-20T10:00:00Z","authorAssociation":"OWNER","author":{"login":"viewer","__typename":"User"}}]}}]}}}}}'; printf 'HTTP 502: Bad Gateway\n' >&2; exit 1"#;
+    let inline = r#"printf '%s\n' '[{"id":1,"body":"private review feedback","user":{"login":"viewer","type":"User"},"author_association":"OWNER","created_at":"2026-10-20T10:00:00Z","html_url":"https://github.com/example/project/pull/7#discussion_r1","path":"src/retry.rs","line":3,"diff_hunk":"@@ -1,3 +1,3 @@"}]'"#;
+    let l = Listening::refusing(
+        "checkinthreadspagefail",
+        &checkin_reads_gh(threads, inline, NO_ROWS, NO_ROWS),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7", "--quiet"], &[]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(
+        out.contains(
+            "could not read whether a thread is resolved on #7: HTTP 502: Bad Gateway\nFalling \
+             back to the comments endpoint"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("private review feedback"), "{out}");
+    assert!(
+        log.contains("api --paginate repos/{owner}/{repo}/pulls/7/comments --hostname github.com"),
+        "{log}"
+    );
+}
+
 /// gh can exit zero with a pull request that has no `reviewThreads` on it.
 /// That is no answer, not an answer of no threads, so the inline comments
 /// are read from REST instead.

@@ -552,23 +552,51 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 items
             };
             let sorted = classify(&repo, &numbers)?;
-            let mut targets = sorted.prs;
+            let mut targets = sorted.prs.clone();
+            let mut results = Vec::new();
+            let mut unresolved = Vec::new();
             for number in sorted.issues {
-                match repo
-                    .try_open_pr_for_issue(number, cfg.base_branch())
-                    .map(OpenPr::into_pr)
-                {
-                    Ok(Some(pr)) => {
+                let failed = match repo.try_open_pr_for_issue(number, cfg.base_branch()) {
+                    Ok(OpenPr::Found(pr)) => {
                         log!("#{number} is an issue; reviewing its open PR {}", pr.url);
                         targets.push(pr.number);
+                        continue;
                     }
-                    Ok(None) => {
-                        logwarn!("#{number} is an issue with no open pull request to review")
+                    Ok(OpenPr::None) => {
+                        logwarn!("#{number} is an issue with no open pull request to review");
+                        continue;
                     }
-                    Err(e) => logwarn!("#{number}: {e}"),
-                }
+                    Ok(OpenPr::Unavailable) => {
+                        "could not tell whether a pull request is open for it".to_string()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                results.push(not_reviewed(number, format!("#{number}"), failed));
+                unresolved.push(number);
             }
-            let mut results = Vec::new();
+            // A named pull request that also closes another issue would be
+            // reviewed against that one's requirements instead, and a verdict
+            // on those can satisfy a merge gate for the issue asked about.
+            let covered = issues_covered_by(&repo, &unresolved, &sorted.prs)?;
+            targets.retain(|&pr| {
+                let held = named_issues_on(pr, &unresolved, &covered);
+                if held.is_empty() {
+                    return true;
+                }
+                let held = held
+                    .iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                results.push(not_reviewed(
+                    pr,
+                    format!("PR #{pr}"),
+                    format!(
+                        "not reviewed: the pull request lookup failed for {held}, which it closes"
+                    ),
+                ));
+                false
+            });
             for number in targets {
                 results.push(if recheck {
                     let mode = review_only::RecheckMode {
@@ -1874,6 +1902,16 @@ fn resume_named_pr(
         Ok(issue) => review::resume_pr(agents, cfg, repo, pr, Some(&issue), holder),
         Err(e) => unreadable_issue(number, pr, &e),
     }
+}
+
+/// The result for something `review` was asked for and left alone, which fails
+/// the run so that it is tried again.
+fn not_reviewed(number: i64, label: String, why: String) -> IssueRun {
+    logwarn!("{label}: {why}");
+    let mut failed = IssueRun::new(number, label);
+    failed.status = Status::Error;
+    failed.notes.push(why);
+    failed
 }
 
 /// The result for an issue whose pull request was left alone because the

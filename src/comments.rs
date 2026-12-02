@@ -398,8 +398,12 @@ impl Repo {
     /// do, which their author association does not say.
     pub fn access_of(&self, login: &str, host: &str) -> Access {
         // A login is a path segment here, so one that could step out of it is
-        // not asked about.
-        if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        // not asked about. Managed users' logins end in `_shortcode`.
+        if login.is_empty()
+            || !login
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Access::Unknown;
         }
         let path = format!("repos/{{owner}}/{{repo}}/collaborators/{login}/permission");

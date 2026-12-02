@@ -617,7 +617,13 @@ pub fn checkin_comment(items: &[Settled], style: &Style) -> Option<String> {
         .collect();
     let answered: Vec<String> = settled_ones()
         .filter(|i| i.ask == Ask::Answer)
-        .map(|i| say(i, &style::sentence(&i.reasoning, style)))
+        .map(|i| {
+            let said = style::sentence(&i.reasoning, style);
+            match &i.blocked {
+                Some(why) => say(i, &format!("{said} Not changed here: {why}.")),
+                None => say(i, &said),
+            }
+        })
         .collect();
     let refused: Vec<String> = settled_ones()
         .filter(|i| i.ask == Ask::Decline)
@@ -2374,6 +2380,12 @@ mod tests {
         assert!(
             reply.contains("Not changed here: the two reviewers"),
             "{reply}"
+        );
+        let summary =
+            checkin_comment(std::slice::from_ref(&item), &Style::default()).expect("the answer");
+        assert!(
+            summary.contains("Not changed here: the two reviewers"),
+            "{summary}"
         );
 
         let unsure = check(true, Ask::Implement, false);

@@ -7900,6 +7900,163 @@ fn a_second_look_in_a_shallow_clone_without_a_merge_base_submits_no_verdict() {
     assert_eq!(0, read_record(&fx, 42).rechecks, "the record moved on");
 }
 
+/// `spar review 42 <args>` where PR #42 adds `feature.txt` on top of
+/// `release/current`, which adds `release.txt` to `main`. Both reviewers diff
+/// against `release/current` and then set the pull request's target to
+/// `after`, as a retarget while they run would. A target of `fail` makes
+/// reading it back fail. With `recorded`, a posted review of the release tip is
+/// on record. Returns the fixture, success, the output, and the gh log.
+#[cfg(unix)]
+fn retargeted_while_read(
+    tag: &str,
+    args: &[&str],
+    answer: &str,
+    recorded: bool,
+    after: &str,
+) -> (Fixture, bool, String, String) {
+    let fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "release/current"]);
+    commit(&fx.work, "release.txt", "release\n", "Start the release");
+    let release = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "feature\n", "Add the feature");
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &fx.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "release/current",
+            "feature",
+            "HEAD:refs/pull/42/head",
+        ],
+    );
+    git(&fx.work, &["checkout", "-q", "main"]);
+    if recorded {
+        write_record(&fx, 42, &blocking_record(&release));
+    }
+    let target = fx.dir.join("target");
+    let gh = format!(
+        "base=$(cat '{}' 2>/dev/null || printf release/current)\n{}",
+        target.display(),
+        review_gh(42, &head, "someone-else")
+            .replace(r#""baseRefName":"main""#, r#""baseRefName":"'"$base"'""#)
+            .replace(
+                r#"      *"--json headRefOid")"#,
+                "      *\"--json baseRefName\") [ \"$base\" != fail ] || exit 1\n        \
+                 printf '{\"baseRefName\":\"%s\"}\\n' \"$base\" ;;\n      *\"--json headRefOid\")"
+            )
+    );
+    let agent = format!(
+        "git diff --name-only origin/release/current...HEAD >> '{dir}/diff'\n\
+         printf '%s' '{after}' > '{target}'\n\
+         printf '%s\\n' '{answer}'",
+        dir = fx.dir.display(),
+        target = target.display()
+    );
+    let (ok, out, log) = review_run_scripted(&fx, args, &agent, &agent, &gh);
+    assert_eq!(
+        "feature.txt\nfeature.txt\n",
+        std::fs::read_to_string(fx.dir.join("diff")).unwrap(),
+        "{out}"
+    );
+    (fx, ok, out, log)
+}
+
+/// Both reviewers read `feature.txt` alone, and the approval went up after a
+/// retarget to `main` had added `release.txt` to the diff.
+#[cfg(unix)]
+#[test]
+fn a_review_whose_pull_request_was_retargeted_while_it_ran_submits_no_verdict() {
+    let args = ["42", "--verdict"];
+    let (fx, ok, out, log) =
+        retargeted_while_read("review-retargeted", &args, CLEAN_REVIEW, false, "main");
+
+    assert!(!ok, "{out}");
+    assert!(log.contains("pr view 42 --json baseRefName"), "{log}");
+    assert!(!submitted_a_review(&log), "{log}");
+    assert!(!log.contains("pr comment"), "{log}");
+    assert!(
+        out.contains(
+            "the pull request was retargeted from `release/current` to `main` while it was \
+             being read"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("the base changed, nothing posted"), "{out}");
+    assert!(out.contains("spar post 42"), "{out}");
+    assert!(
+        !fx.work.join(".spar/state/review-42.json").exists(),
+        "a verdict was saved"
+    );
+
+    // Unmoved, the same review approves, so the retarget is what held it.
+    let (_, ok, out, log) = retargeted_while_read(
+        "review-not-retargeted",
+        &args,
+        CLEAN_REVIEW,
+        false,
+        "release/current",
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("approval posted"), "{out}");
+    assert!(submitted_a_review(&log), "{log}");
+}
+
+/// A target that cannot be read back is not one the review is known to match.
+#[cfg(unix)]
+#[test]
+fn a_review_whose_target_cannot_be_read_back_submits_no_verdict() {
+    let (fx, ok, out, log) = retargeted_while_read(
+        "review-target-unread",
+        &["42", "--verdict"],
+        CLEAN_REVIEW,
+        false,
+        "fail",
+    );
+
+    assert!(!ok, "{out}");
+    assert!(!submitted_a_review(&log), "{log}");
+    assert!(!log.contains("pr comment"), "{log}");
+    assert!(
+        out.contains("could not confirm PR #42 still targets `release/current`"),
+        "{out}"
+    );
+    assert!(out.contains("spar post 42"), "{out}");
+    assert!(!read_record(&fx, 42).posted);
+}
+
+/// A second look submits a verdict every time, so it is held to the same.
+#[cfg(unix)]
+#[test]
+fn a_second_look_whose_pull_request_was_retargeted_while_it_ran_submits_no_verdict() {
+    let (fx, ok, out, log) = retargeted_while_read(
+        "recheck-retargeted",
+        &["42", "--recheck"],
+        RECHECK_FIXED,
+        true,
+        "main",
+    );
+
+    assert!(!ok, "{out}");
+    assert!(!submitted_a_review(&log), "{log}");
+    assert!(
+        out.contains(
+            "the pull request was retargeted from `release/current` to `main` while it was \
+             being read"
+        ),
+        "{out}"
+    );
+    let record = read_record(&fx, 42);
+    assert_eq!(0, record.rechecks, "the record moved on");
+    assert_ne!(
+        git(&fx.work, &["rev-parse", "feature"]).trim(),
+        record.head,
+        "the record moved on"
+    );
+}
+
 /// `spar review` used to leave nothing behind: not the commit it read, not the
 /// points it raised, and never a verdict GitHub would show. A second look needs
 /// all three.

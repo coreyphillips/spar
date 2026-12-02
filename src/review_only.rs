@@ -238,6 +238,7 @@ fn review_inner(
         &mut state,
         Reviewed {
             head: &head,
+            base: &base,
             started,
             opts,
             issue,
@@ -277,6 +278,8 @@ fn comparable_base(repo: &Repo, work_dir: &Path, pr: i64, base: &str) -> Result<
 #[derive(Debug, Clone, Copy)]
 struct Reviewed<'a> {
     head: &'a str,
+    /// The branch the pull request targeted when the review began.
+    base: &'a str,
     started: u64,
     opts: ReviewOpts,
     issue: Option<&'a Issue>,
@@ -902,9 +905,10 @@ fn finish(
     // A line comment can only travel on a review, so findings that have a line
     // make one even without --verdict. With no verdict it is a plain comment
     // review, which approves nothing and asks for nothing.
-    let posted = match repo.record_failed_write(moved_since(repo, pr, reviewed.head)) {
-        Ok(Some(now)) => {
-            hold_back(repo, state, pr.number, &comment, reviewed.head, &now);
+    let (head, base) = (reviewed.head, reviewed.base);
+    let posted = match repo.record_failed_write(moved_since(repo, pr, head, base)) {
+        Ok(Some(moved)) => {
+            hold_back(repo, state, pr.number, &comment, head, base, &moved);
             return Ok(());
         }
         Ok(None) if reviewed.opts.verdict || !inline.comments.is_empty() => repo.submit_review(
@@ -976,30 +980,63 @@ fn held_because(dry_run: bool) -> &'static str {
 /// and the error the run reports says so.
 const POST_FAILED: &str = "could not post the review";
 
-/// Where the head is just before a look posts, when it is no longer the one
-/// the look read. A look takes minutes, and a push in that time makes its
-/// verdict one about a commit the author has already moved past.
-fn moved_since(repo: &Repo, pr: &PrView, reviewed: &str) -> Result<Option<String>> {
-    let live = repo.live_head(pr)?;
-    Ok(live.moved_from(reviewed).map(str::to_string))
+/// What a finished look read that the pull request has since moved off.
+#[derive(Debug)]
+enum Moved {
+    /// The head, now at this commit.
+    Head(String),
+    /// The branch the pull request targets, now this one. The head is the
+    /// same and the diff is not: a retarget brings in whatever the new base
+    /// lacks, which neither reviewer read.
+    Base(String),
 }
 
-/// A finished look whose head moved: kept off the pull request, saved here,
-/// and left for the next look to do on the new head. No record is written, so
-/// that look starts from the last one that was posted.
+/// What the pull request has moved off just before a look posts. A look takes
+/// minutes, and a push or a retarget in that time makes its verdict one about
+/// a diff the pull request no longer shows. A base that cannot be read back is
+/// an error, so nothing posts on a diff nobody could confirm.
+fn moved_since(repo: &Repo, pr: &PrView, head: &str, base: &str) -> Result<Option<Moved>> {
+    let live = repo.live_head(pr)?;
+    if let Some(now) = live.moved_from(head) {
+        return Ok(Some(Moved::Head(now.to_string())));
+    }
+    let target = repo.pr_base_ref(pr.number).map_err(|e| {
+        spar_err!(
+            "could not confirm PR #{} still targets `{}`: {e}",
+            pr.number,
+            base.trim()
+        )
+    })?;
+    Ok(retargeted(base, &target).then_some(Moved::Base(target)))
+}
+
+fn retargeted(reviewed: &str, now: &str) -> bool {
+    reviewed.trim() != now.trim()
+}
+
+/// A finished look the pull request moved under: kept off the pull request,
+/// saved here, and left for the next look to do against what it is now. No
+/// record is written, so that look starts from the last one that was posted.
 fn hold_back(
     repo: &Repo,
     state: &mut IssueRun,
     number: i64,
     body: &str,
-    reviewed: &str,
-    now: &str,
+    head: &str,
+    base: &str,
+    moved: &Moved,
 ) {
-    let note = moved_note(reviewed, now);
+    let (note, why) = match moved {
+        Moved::Head(now) => (moved_note(head, now), "the head moved, nothing posted"),
+        Moved::Base(now) => (
+            retargeted_note(head, base, now),
+            "the base changed, nothing posted",
+        ),
+    };
     log!("PR #{number}: {note}");
     state.status = Status::Moved;
     state.notes.insert(0, note);
-    save_unposted(repo, number, body, "the head moved, nothing posted");
+    save_unposted(repo, number, body, why);
 }
 
 /// A look that stops before any agent runs, because the head it would read is
@@ -1056,6 +1093,17 @@ fn moved_note(reviewed: &str, now: &str) -> String {
         short(reviewed),
         short(now),
         short(reviewed)
+    )
+}
+
+fn retargeted_note(head: &str, base: &str, now: &str) -> String {
+    format!(
+        "the pull request was retargeted from `{}` to `{}` while it was being read, so the \
+         review of {} against `{}` was not posted",
+        base.trim(),
+        now.trim(),
+        short(head),
+        base.trim()
     )
 }
 
@@ -1913,9 +1961,9 @@ fn recheck_phases(
         save_unposted(repo, pr.number, &body, held_because(look.mode.dry_run));
         return Ok(());
     }
-    let posted = match repo.record_failed_write(moved_since(repo, pr, look.head)) {
-        Ok(Some(now)) => {
-            hold_back(repo, state, pr.number, &body, look.head, &now);
+    let posted = match repo.record_failed_write(moved_since(repo, pr, look.head, look.base)) {
+        Ok(Some(moved)) => {
+            hold_back(repo, state, pr.number, &body, look.head, look.base, &moved);
             return Ok(());
         }
         Ok(None) => repo.submit_review(
@@ -4094,6 +4142,31 @@ mod recheck_tests {
             "{}",
             notes[2]
         );
+    }
+
+    /// A retarget keeps the head and changes the diff, so the note names both
+    /// branches and the commit that was read against the old one.
+    #[test]
+    fn a_look_stopped_by_a_retarget_names_both_branches() {
+        let head = "fb3a7ab968922371f4fc0f572a07d770067a5110";
+        let note = retargeted_note(head, "release/current", "main");
+        assert_eq!(
+            "the pull request was retargeted from `release/current` to `main` while it was \
+             being read, so the review of fb3a7ab against `release/current` was not posted",
+            note
+        );
+        assert!(
+            style::violations(&note, &Style::default()).is_empty(),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn only_a_different_branch_is_a_retarget() {
+        assert!(!retargeted("main", "main"));
+        assert!(!retargeted("main", "main\n"));
+        assert!(retargeted("release/current", "main"));
+        assert!(retargeted("main", "Main"));
     }
 
     #[test]

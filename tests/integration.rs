@@ -11121,6 +11121,60 @@ fn checkin_falls_back_to_the_inline_comments_when_the_threads_cannot_be_read() {
     );
 }
 
+/// gh can exit zero with a pull request that has no `reviewThreads` on it.
+/// That is no answer, not an answer of no threads, so the inline comments
+/// are read from REST instead.
+const THREADS_MISSING: &str = r#"printf '%s\n' '{"data":{"repository":{"pullRequest":{}}}}'"#;
+
+#[test]
+#[cfg(unix)]
+fn checkin_falls_back_to_the_inline_comments_when_graphql_omits_the_threads() {
+    let l = Listening::refusing(
+        "checkinthreadsmissing",
+        &checkin_reads_gh(THREADS_MISSING, NO_ROWS, NO_ROWS, NO_ROWS),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(
+        out.contains("Falling back to the comments endpoint"),
+        "{out}"
+    );
+    assert!(out.contains("#7: nothing left unanswered"), "{out}");
+    assert!(
+        log.contains("api --paginate repos/{owner}/{repo}/pulls/7/comments --hostname github.com"),
+        "{log}"
+    );
+}
+
+/// The reproduction from the issue: the threads missing, and the inline
+/// comments unreadable, was reported as nothing left unanswered.
+#[test]
+#[cfg(unix)]
+fn checkin_fails_when_graphql_omits_the_threads_and_the_inline_comments_cannot_be_read() {
+    let l = Listening::refusing(
+        "checkinthreadsmissingrestfail",
+        &checkin_reads_gh(THREADS_MISSING, BAD_GATEWAY, NO_ROWS, NO_ROWS),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(!ok, "{out}\n{log}");
+    assert!(
+        out.contains(
+            "could not read the review threads or the inline comments on #7: HTTP 502: Bad \
+             Gateway"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("nothing left unanswered"), "{out}");
+    assert!(
+        log.contains("repos/{owner}/{repo}/pulls/7/comments"),
+        "{log}"
+    );
+}
+
 /// With both the threads and the inline comments they fall back to
 /// unreadable, nothing inline was read at all.
 #[test]

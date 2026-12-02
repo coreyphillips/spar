@@ -2568,6 +2568,43 @@ enum ReleaseClone {
     Shallow,
 }
 
+/// A `--depth 1` clone of the fixture's origin, where `feature` is one commit
+/// ahead of `release/current`. It has both tips and none of the history
+/// joining them.
+#[cfg(unix)]
+fn shallow_release_clone(fx: &Fixture) -> PathBuf {
+    // A local path ignores --depth, so the clone goes over a URL.
+    let url = format!("file://{}", fx.dir.join("origin.git").display());
+    let shallow = fx.dir.join("shallow");
+    git(
+        &fx.dir,
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &url,
+            shallow.to_str().unwrap(),
+        ],
+    );
+    git(&shallow, &["config", "user.email", "spar@example.invalid"]);
+    git(&shallow, &["config", "user.name", "spar test"]);
+    git(&shallow, &["config", "commit.gpgsign", "false"]);
+    git(
+        &shallow,
+        &["rev-parse", "--verify", "origin/release/current"],
+    );
+    git(&shallow, &["rev-parse", "--verify", "origin/feature"]);
+    let joined = Command::new("git")
+        .args(["merge-base", "origin/release/current", "origin/feature"])
+        .current_dir(&shallow)
+        .output()
+        .unwrap();
+    assert!(!joined.status.success(), "the clone is not shallow enough");
+    shallow
+}
+
 /// `spar resume 42 --base <base>` with auto-merge on, where PR #42's branch
 /// is one commit ahead of `release/current` on origin. `agent` is the body of
 /// both agents' script, with `DIR` standing for the fixture directory. Returns
@@ -2598,38 +2635,7 @@ fn resume_onto_release(
             assert!(git(&fx.work, &["for-each-ref", "refs/remotes/origin/release"]).is_empty());
             fx.work.clone()
         }
-        ReleaseClone::Shallow => {
-            // A local path ignores --depth, so the clone goes over a URL.
-            let url = format!("file://{}", fx.dir.join("origin.git").display());
-            let shallow = fx.dir.join("shallow");
-            git(
-                &fx.dir,
-                &[
-                    "clone",
-                    "-q",
-                    "--depth",
-                    "1",
-                    "--no-single-branch",
-                    &url,
-                    shallow.to_str().unwrap(),
-                ],
-            );
-            git(&shallow, &["config", "user.email", "spar@example.invalid"]);
-            git(&shallow, &["config", "user.name", "spar test"]);
-            git(&shallow, &["config", "commit.gpgsign", "false"]);
-            git(
-                &shallow,
-                &["rev-parse", "--verify", "origin/release/current"],
-            );
-            git(&shallow, &["rev-parse", "--verify", "origin/feature"]);
-            let joined = Command::new("git")
-                .args(["merge-base", "origin/release/current", "origin/feature"])
-                .current_dir(&shallow)
-                .output()
-                .unwrap();
-            assert!(!joined.status.success(), "the clone is not shallow enough");
-            shallow
-        }
+        ReleaseClone::Shallow => shallow_release_clone(&fx),
     };
 
     let bin = fx.dir.join("bin");
@@ -7660,6 +7666,124 @@ fn review_run_configured(
     let (ok, stdout, stderr) = spar_with_env(&argv, &fx.dir, &vars);
     let log = std::fs::read_to_string(&log).unwrap_or_default();
     (ok, format!("{stdout}\n{stderr}"), log)
+}
+
+/// A `--depth 1` clone where PR #42 is one commit ahead of `release/current`
+/// and nothing joins the two, with a fake `gh` for it. With `recorded`, a
+/// posted review of the base tip is on record, so a second look has something
+/// to follow.
+#[cfg(unix)]
+fn shallow_pr_fixture(tag: &str, recorded: bool) -> (Fixture, String) {
+    let mut fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "release/current"]);
+    commit(&fx.work, "release.txt", "release\n", "Start the release");
+    let release = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "feature\n", "Add the feature");
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &fx.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "release/current",
+            "feature",
+            "HEAD:refs/pull/42/head",
+        ],
+    );
+    git(&fx.work, &["checkout", "-q", "main"]);
+    fx.work = shallow_release_clone(&fx);
+    if recorded {
+        write_record(&fx, 42, &blocking_record(&release));
+    }
+    let gh = review_gh(42, &head, "someone-else").replace(
+        r#""baseRefName":"main""#,
+        r#""baseRefName":"release/current""#,
+    );
+    (fx, gh)
+}
+
+/// A reviewer that appends its diff against `release/current` to `diff` and
+/// gives `answer` however the diff went.
+#[cfg(unix)]
+fn diffing_reviewer(fx: &Fixture, answer: &str) -> String {
+    format!(
+        "git diff --name-only origin/release/current...HEAD >> {dir}/diff 2>&1\n\
+         printf '%s\\n' '{answer}'",
+        dir = fx.dir.display()
+    )
+}
+
+/// Both reviewers' diffs failed with `no merge base`, both answered with no
+/// findings, and that went up as an approval of the PR head.
+#[cfg(unix)]
+#[test]
+fn a_review_in_a_shallow_clone_without_a_merge_base_submits_no_verdict() {
+    let (fx, gh) = shallow_pr_fixture("review-shallow-base", false);
+    let agent = diffing_reviewer(&fx, CLEAN_REVIEW);
+    let args = ["42", "--verdict"];
+
+    let (ok, out, log) = review_run_scripted(&fx, &args, &agent, &agent, &gh);
+
+    assert!(!ok, "{out}");
+    assert!(!fx.dir.join("diff").exists(), "a reviewer ran:\n{out}");
+    assert!(
+        out.contains(
+            "PR #42 and `release/current`, the base selected for it, share no history in this \
+             shallow clone"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("git fetch --unshallow origin"), "{out}");
+    assert!(
+        out.contains("PR #42 was not reviewed, and nothing was posted to it."),
+        "{out}"
+    );
+    assert!(!submitted_a_review(&log), "{log}");
+    assert!(!log.contains("pr comment"), "{log}");
+    assert!(
+        !fx.work.join(".spar/state/review-42.json").exists(),
+        "a verdict was saved"
+    );
+
+    // The advice works: with the history fetched, the same review reads the
+    // change and approves it.
+    git(&fx.work, &["fetch", "-q", "--unshallow", "origin"]);
+    let (ok, out, log) = review_run_scripted(&fx, &args, &agent, &agent, &gh);
+
+    assert!(ok, "{out}");
+    assert_eq!(
+        "feature.txt\nfeature.txt\n",
+        std::fs::read_to_string(fx.dir.join("diff")).unwrap(),
+        "{out}"
+    );
+    assert!(submitted_a_review(&log), "{log}");
+    assert!(out.contains("approval posted"), "{out}");
+}
+
+/// A second look submits a verdict every time, so it is held to the same.
+#[cfg(unix)]
+#[test]
+fn a_second_look_in_a_shallow_clone_without_a_merge_base_submits_no_verdict() {
+    let (fx, gh) = shallow_pr_fixture("recheck-shallow-base", true);
+    let agent = diffing_reviewer(&fx, RECHECK_FIXED);
+
+    let (ok, out, log) = review_run_scripted(&fx, &["42", "--recheck"], &agent, &agent, &gh);
+
+    assert!(!ok, "{out}");
+    assert!(!fx.dir.join("diff").exists(), "a reviewer ran:\n{out}");
+    assert!(
+        out.contains("PR #42 and `release/current`, the base selected for it, share no history"),
+        "{out}"
+    );
+    assert!(out.contains("git fetch --unshallow origin"), "{out}");
+    assert!(
+        out.contains("PR #42 was not reviewed, and nothing was posted to it."),
+        "{out}"
+    );
+    assert!(!submitted_a_review(&log), "{log}");
+    assert_eq!(0, read_record(&fx, 42).rechecks, "the record moved on");
 }
 
 /// `spar review` used to leave nothing behind: not the commit it read, not the

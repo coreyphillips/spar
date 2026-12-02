@@ -1258,14 +1258,13 @@ fn review_loop(
     // branch was built from. Resolved before anything is persisted or
     // reviewed, since an approval of a review whose diff failed can merge.
     let pr = ctx.pr_number;
-    let base_ref = repo.resolve_base_ref(&ctx.work_dir, &base).map_err(|e| {
-        e.with_message(format!(
-            "could not resolve `{base}`, the base selected for PR #{pr}: {} PR #{pr} was not \
-             reviewed or merged.",
-            e.last_line()
-        ))
-    })?;
-    require_shared_history(repo, ctx, &base, &base_ref)?;
+    let base_ref = comparable_base(
+        repo,
+        &ctx.work_dir,
+        pr,
+        &base,
+        &format!("PR #{pr} was not reviewed or merged."),
+    )?;
     // Never the agent that made the last commit, on entry and after every
     // round. An approval or a deadlock ends the round with nothing edited, so
     // those paths persist it unchanged.
@@ -1682,37 +1681,52 @@ fn review_loop(
     )
 }
 
-/// Fails unless the PR head and `base_ref` have a merge base in this clone.
+/// The ref a review of PR `pr`, checked out at `work_dir`, diffs against:
+/// `base` resolved to a commit, fetched when missing, and sharing a merge base
+/// with HEAD. `untouched` ends every error, saying what the failure spared.
 ///
-/// The reviewer diffs `base_ref...HEAD`, which fails without one, and a
-/// reviewer can approve after its diff failed. A shallow clone is the usual
-/// way to get here: it can hold both tips and none of the history between them.
-fn require_shared_history(repo: &Repo, ctx: &LoopCtx, base: &str, base_ref: &str) -> Result<()> {
-    let pr = ctx.pr_number;
+/// The reviewer diffs `base_ref...HEAD`, which fails without both, and a
+/// reviewer can approve after its diff failed. So any review that can approve
+/// or merge settles this before a reviewer starts. A shallow clone is the usual
+/// way to miss the merge base: it can hold both tips and none of the history
+/// between them.
+pub(crate) fn comparable_base(
+    repo: &Repo,
+    work_dir: &Path,
+    pr: i64,
+    base: &str,
+    untouched: &str,
+) -> Result<String> {
+    let base_ref = repo.resolve_base_ref(work_dir, base).map_err(|e| {
+        e.with_message(format!(
+            "could not resolve `{base}`, the base selected for PR #{pr}: {} {untouched}",
+            e.last_line()
+        ))
+    })?;
     let shared = repo
-        .shares_history_checked(&ctx.work_dir, base_ref, "HEAD")
+        .shares_history_checked(work_dir, &base_ref, "HEAD")
         .map_err(|e| {
             e.with_message(format!(
-                "could not compare PR #{pr} with `{base}`, the base selected for it: {} PR #{pr} \
-                 was not reviewed or merged.",
+                "could not compare PR #{pr} with `{base}`, the base selected for it: {} \
+                 {untouched}",
                 e.last_line()
             ))
         })?;
     if shared {
-        return Ok(());
+        return Ok(base_ref);
     }
-    if matches!(repo.is_shallow_checked(&ctx.work_dir), Ok(true)) {
+    if matches!(repo.is_shallow_checked(work_dir), Ok(true)) {
         bail!(
             "PR #{pr} and `{base}`, the base selected for it, share no history in this shallow \
              clone, so the review could not compare them. Fetch the missing history with `git \
              fetch --unshallow origin` in {}, or `git fetch --deepen=<commits> origin` for part \
-             of it, then run spar again. PR #{pr} was not reviewed or merged.",
+             of it, then run spar again. {untouched}",
             repo.root().display()
         );
     }
     bail!(
         "PR #{pr} and `{base}`, the base selected for it, share no history, so the review could \
-         not compare them. PR #{pr} was not reviewed or merged."
+         not compare them. {untouched}"
     )
 }
 

@@ -3365,7 +3365,13 @@ impl Filed {
 /// anything but the exact string that will land on GitHub means the duplicate
 /// check can never hit.
 pub fn file_as_issue(repo: &Repo, title: &str, body: &str) -> Result<Filed> {
-    file_as_issue_apart_from(repo, title, body, None)
+    file_as_issue_on(repo, title, body, None)
+}
+
+/// `file_as_issue`, reading the comments on an issue it adds to from `host`,
+/// as `Repo::comment_issue_on` does.
+pub fn file_as_issue_on(repo: &Repo, title: &str, body: &str, host: Option<&str>) -> Result<Filed> {
+    file_issue(repo, title, body, None, host)
 }
 
 /// The same, with one issue this cannot be a duplicate of.
@@ -3378,6 +3384,16 @@ pub fn file_as_issue_apart_from(
     title: &str,
     body: &str,
     apart_from: Option<i64>,
+) -> Result<Filed> {
+    file_issue(repo, title, body, apart_from, None)
+}
+
+fn file_issue(
+    repo: &Repo,
+    title: &str,
+    body: &str,
+    apart_from: Option<i64>,
+    host: Option<&str>,
 ) -> Result<Filed> {
     let title = repo.record_failed_write(repo.clean_title(title))?;
     if title.trim().is_empty() {
@@ -3418,7 +3434,7 @@ pub fn file_as_issue_apart_from(
                      comment",
                     existing.number
                 );
-                repo.comment_issue(existing.number, &issue_body)?;
+                repo.comment_issue_on(existing.number, &issue_body, host)?;
                 return Ok(Filed::AddedTo(existing.number, existing.url));
             }
             logdim!(

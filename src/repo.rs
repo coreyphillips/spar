@@ -5805,10 +5805,17 @@ impl Repo {
         Ok(self.host.get_or_init(|| host))
     }
 
+    /// The login `gh` is authenticated as on `host`, the one holding a pull
+    /// request or issue being answered. `viewer_login` asks gh's default
+    /// host, which can be another account.
+    pub fn viewer_login_on(&self, host: &str) -> Result<String> {
+        self.login_on(Some(host))
+    }
+
     /// The login `gh` is authenticated as on `host`, or on gh's default host
     /// for `None`.
     fn login_on(&self, host: Option<&str>) -> Result<String> {
-        let host = host.map_or(vec![], |host| vec!["--hostname", host]);
+        let host = on_host(host);
         // Not `gh_try`: on an HTTP error gh prints the response body to stdout.
         let rest = self
             .gh(&[&["api", "user"], &host[..], &["--jq", ".login"]].concat())
@@ -6490,17 +6497,32 @@ impl Repo {
     /// Comment on a pull request, and say where the comment is when GitHub
     /// did. An identical comment already there is this one.
     pub fn comment_pr(&self, number: i64, body: &str) -> Result<Option<String>> {
+        self.comment_pr_on(number, body, None)
+    }
+
+    /// `comment_pr`, reading the comments already there from `host`, the
+    /// pull request's own. `gh pr comment` posts to the remote's host either
+    /// way.
+    pub fn comment_pr_on(
+        &self,
+        number: i64,
+        body: &str,
+        host: Option<&str>,
+    ) -> Result<Option<String>> {
         let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.try_issue_comments(number))?;
+        let comments = self.record_failed_write(self.issue_comments_on(number, host))?;
         if let Some(comment) = exact_comment(&comments, &body) {
             return Ok(html_url(comment));
         }
         let posted = self.gh(&["pr", "comment", &number.to_string(), "--body", &body]);
         let result = match posted {
             Ok(stdout) => Ok(printed_url(&stdout)),
-            Err(post_error) => {
-                reconcile_comment_post(number, &body, post_error, self.try_issue_comments(number))
-            }
+            Err(post_error) => reconcile_comment_post(
+                number,
+                &body,
+                post_error,
+                self.issue_comments_on(number, host),
+            ),
         };
         self.record_write(result)
     }
@@ -6654,18 +6676,27 @@ impl Repo {
     }
 
     pub fn comment_issue(&self, number: i64, body: &str) -> Result<()> {
+        self.comment_issue_on(number, body, None)
+    }
+
+    /// `comment_issue`, reading the comments already there from `host`, as
+    /// `comment_pr_on` does.
+    pub fn comment_issue_on(&self, number: i64, body: &str, host: Option<&str>) -> Result<()> {
         let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.try_issue_comments(number))?;
+        let comments = self.record_failed_write(self.issue_comments_on(number, host))?;
         if exact_comment(&comments, &body).is_some() {
             return Ok(());
         }
         let posted = self.gh(&["issue", "comment", &number.to_string(), "--body", &body]);
         let result = match posted {
             Ok(_) => Ok(()),
-            Err(post_error) => {
-                reconcile_comment_post(number, &body, post_error, self.try_issue_comments(number))
-                    .map(|_| ())
-            }
+            Err(post_error) => reconcile_comment_post(
+                number,
+                &body,
+                post_error,
+                self.issue_comments_on(number, host),
+            )
+            .map(|_| ()),
         };
         self.record_write(result)
     }
@@ -7664,13 +7695,21 @@ impl Repo {
     /// go on regardless. A caller deciding whether it has already written here
     /// wants `try_issue_comments`, since for that one no comments and no answer
     /// are opposite answers.
-    pub fn issue_comments(&self, number: i64) -> Vec<Value> {
-        self.try_issue_comments(number).unwrap_or_default()
+    pub fn issue_comments(&self, number: i64, host: &str) -> Vec<Value> {
+        self.issue_comments_on(number, Some(host))
+            .unwrap_or_default()
     }
 
     pub fn try_issue_comments(&self, number: i64) -> Result<Vec<Value>> {
+        self.issue_comments_on(number, None)
+    }
+
+    /// `try_issue_comments` asked of `host`, or of gh's default host for
+    /// `None`.
+    pub fn issue_comments_on(&self, number: i64, host: Option<&str>) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments");
-        try_parse_comment_pages(&self.gh(&["api", "--paginate", &path])?)
+        let args = [&["api", "--paginate", path.as_str()], &on_host(host)[..]].concat();
+        try_parse_comment_pages(&self.gh(&args)?)
     }
 
     /// An issue as the REST API returns it, which is the one read that says
@@ -10578,9 +10617,19 @@ pub fn parse_closing_prs(text: &str, issue: i64) -> Option<(Vec<LinkedPrRow>, bo
 }
 
 /// `host` out of `https://host/owner/name/pull/1`.
-fn host_of(url: &str) -> Option<&str> {
+pub(crate) fn host_of(url: &str) -> Option<&str> {
     let host = url.trim().split_once("://")?.1.split('/').next()?;
     (!host.is_empty()).then_some(host)
+}
+
+/// The `gh api` arguments that send a call to `host`, or nothing for gh's
+/// default host.
+///
+/// `gh api` fills `{owner}` and `{repo}` from the checkout's remote but sends
+/// the request to gh's default host, so without this a call naming this
+/// repository that way can reach a different one with the same name.
+pub(crate) fn on_host(host: Option<&str>) -> Vec<&str> {
+    host.map_or(vec![], |host| vec!["--hostname", host])
 }
 
 /// Both halves together, for the tests that hold the real payload.

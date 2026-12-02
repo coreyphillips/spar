@@ -17,7 +17,7 @@ use crate::config::Trust;
 use crate::error::Result;
 pub use crate::model::Author;
 use crate::model::{login_of, Answered, Issue, IssueComment};
-use crate::repo::{parse_comment_pages, Repo, COMMENT_MARKER, STATE_MARKER};
+use crate::repo::{on_host, parse_comment_pages, Repo, COMMENT_MARKER, STATE_MARKER};
 use crate::{logdim, logwarn, spar_err};
 
 const THREADS_QUERY: &str = "\
@@ -278,65 +278,75 @@ impl Repo {
     /// `-F number=` and not `-f`: `-F` converts a bare integer to a JSON
     /// number, which is what `Int!` requires, while `-f` would send the string
     /// "478" and the server would reject the whole query. `-F owner={owner}`
-    /// takes the placeholder from the checkout, so this works against any host
-    /// with no host handling of its own.
+    /// takes the placeholder from the checkout, but the query goes to `host`,
+    /// or to gh's default host for `None`, which is not always the checkout's.
     ///
     /// `--paginate` works because the query declares `$endCursor` and returns
     /// `pageInfo`, and each page arrives as its own JSON document, which is the
     /// shape `parse_comment_pages` already flattens.
-    pub fn review_threads(&self, number: i64) -> Result<Vec<RawThread>> {
+    pub fn review_threads(&self, number: i64, host: Option<&str>) -> Result<Vec<RawThread>> {
+        let number = format!("number={number}");
+        let query = format!("query={THREADS_QUERY}");
         let text = self.gh(&[
-            "api",
-            "graphql",
-            "--paginate",
-            "-F",
-            "owner={owner}",
-            "-F",
-            "repo={repo}",
-            "-F",
-            &format!("number={number}"),
-            "-f",
-            &format!("query={THREADS_QUERY}"),
-        ])?;
+            &["api", "graphql", "--paginate"],
+            &on_host(host)[..],
+            &[
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                &number,
+                "-f",
+                &query,
+            ],
+        ]
+        .concat())?;
         Ok(parse_review_threads(&text))
     }
 
-    /// Submitted review bodies. There is no thread to reply into, so these can
-    /// only ever be answered with a comment on the pull request. Nothing when
-    /// they cannot be read.
-    pub fn pr_reviews(&self, number: i64) -> Vec<Value> {
-        submitted_with_a_body(self.try_pr_reviews(number).unwrap_or_default())
+    /// Submitted review bodies on `host`. There is no thread to reply into, so
+    /// these can only ever be answered with a comment on the pull request.
+    /// Nothing when they cannot be read.
+    pub fn pr_reviews(&self, number: i64, host: &str) -> Vec<Value> {
+        submitted_with_a_body(self.pr_reviews_on(number, Some(host)).unwrap_or_default())
     }
 
     /// Every submitted review, unfiltered, and an error when GitHub could not
     /// be read. The duplicate check before a verdict is posted needs to tell
     /// "no reviews" from "no answer".
     pub fn try_pr_reviews(&self, number: i64) -> Result<Vec<Value>> {
+        self.pr_reviews_on(number, None)
+    }
+
+    fn pr_reviews_on(&self, number: i64, host: Option<&str>) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
-        crate::repo::try_parse_comment_pages(&self.gh(&["api", "--paginate", &path])?)
+        let args = [&["api", "--paginate", path.as_str()], &on_host(host)[..]].concat();
+        crate::repo::try_parse_comment_pages(&self.gh(&args)?)
     }
 
-    /// Inline comments without their threads. The fallback for a host where the
-    /// GraphQL query will not run.
-    pub fn pr_review_comments(&self, number: i64) -> Vec<Value> {
+    /// Inline comments on `host` without their threads. The fallback for a
+    /// host where the GraphQL query will not run.
+    pub fn pr_review_comments(&self, number: i64, host: &str) -> Vec<Value> {
         let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments");
-        parse_comment_pages(&self.gh_try(&["api", "--paginate", &path]))
+        parse_comment_pages(&self.gh_try(&["api", "--paginate", &path, "--hostname", host]))
     }
 
-    /// The same, and an error when GitHub could not be read.
+    /// The same on gh's default host, and an error when GitHub could not be
+    /// read.
     pub fn try_pr_review_comments(&self, number: i64) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments");
         crate::repo::try_parse_comment_pages(&self.gh(&["api", "--paginate", &path])?)
     }
 
-    /// Reply inside an inline review thread.
+    /// Reply inside an inline review thread on pull request `pr` on `host`.
     ///
     /// REST and not GraphQL, deliberately. `addPullRequestReviewThreadReply`
     /// needs the thread's node id, which only the GraphQL read produces, while
     /// this needs the id of the comment that started the thread, which spar has
     /// on either path. So replying keeps working on a host where reading the
     /// threads did not.
-    pub fn reply_in_thread(&self, pr: i64, root: i64, body: &str) -> Result<()> {
+    pub fn reply_in_thread(&self, pr: i64, root: i64, body: &str, host: &str) -> Result<()> {
         // Signed like everything else spar composes, so somebody else's spar
         // reading this thread can tell the reply from a person's.
         let body = self.record_failed_write(self.clean(&crate::repo::signed(body)))?;
@@ -347,6 +357,8 @@ impl Repo {
                 "-X",
                 "POST",
                 &path,
+                "--hostname",
+                host,
                 "-F",
                 &format!("in_reply_to={root}"),
                 "-f",
@@ -357,12 +369,12 @@ impl Repo {
         self.record_write(replied)
     }
 
-    /// Mark a review thread resolved.
+    /// Mark a review thread on `host` resolved.
     ///
     /// GraphQL only: REST has never exposed it. A failure does not stop the
     /// remaining replies, but it is included in the final write summary and
     /// makes the command return non-zero after that work finishes.
-    pub fn resolve_thread(&self, thread_id: &str) -> Result<()> {
+    pub fn resolve_thread(&self, thread_id: &str, host: &str) -> Result<()> {
         if thread_id.trim().is_empty() {
             return self.record_failed_write(Err(spar_err!("no thread id to resolve")));
         }
@@ -370,6 +382,8 @@ impl Repo {
             .gh(&[
                 "api",
                 "graphql",
+                "--hostname",
+                host,
                 "-f",
                 &format!("query={RESOLVE_MUTATION}"),
                 "-f",
@@ -612,8 +626,13 @@ pub fn answered_after(viewer_times: &[String], at: &str) -> bool {
 ///
 /// `pr` is false for an issue with no pull request, where there are no review
 /// threads and no reviews to read.
-pub fn gather(repo: &Repo, number: i64, pr: bool, seen: &Answered) -> Result<Gathered> {
-    let viewer = repo.viewer_login()?.to_string();
+///
+/// Everything is read from `host`, the one in the item's URL, and so is who
+/// the viewer is there. gh's default host can hold a different repository
+/// with the same name, whose comments and author associations are not this
+/// one's.
+pub fn gather(repo: &Repo, number: i64, host: &str, pr: bool, seen: &Answered) -> Result<Gathered> {
+    let viewer = repo.viewer_login_on(host)?;
     let mut out = Gathered::default();
     let mut n = 0usize;
     let mut next_ref = || {
@@ -623,7 +642,7 @@ pub fn gather(repo: &Repo, number: i64, pr: bool, seen: &Answered) -> Result<Gat
 
     // -- inline threads ---------------------------------------------------
     let threads = if pr {
-        let (threads, degraded) = threads_or_rest(repo, number);
+        let (threads, degraded) = threads_or_rest(repo, number, host);
         out.degraded = degraded;
         threads
     } else {
@@ -694,12 +713,12 @@ pub fn gather(repo: &Repo, number: i64, pr: bool, seen: &Answered) -> Result<Gat
     // Neither has a thread, so "answered" is a later comment by the viewer,
     // narrowed by the watermark so one summary comment cannot silently swallow
     // a comment spar never read.
-    let top = repo.issue_comments(number);
+    let top = repo.issue_comments(number, host);
     let viewer_times = viewer_answer_times(&top, &viewer);
 
     let mut loose: Vec<(String, Pending)> = Vec::new();
     if pr {
-        for review in repo.pr_reviews(number) {
+        for review in repo.pr_reviews(number, host) {
             if let Some(p) = loose_comment(&review, "review", CommentKind::ReviewSummary, &viewer) {
                 loose.push(p);
             }
@@ -730,8 +749,8 @@ pub fn gather(repo: &Repo, number: i64, pr: bool, seen: &Answered) -> Result<Gat
 /// The review threads, or the inline comments rebuilt into threads when the
 /// GraphQL read fails. True in the second case: nothing is resolved on a
 /// degraded run, since whether a thread is resolved was never read.
-fn threads_or_rest(repo: &Repo, number: i64) -> (Vec<RawThread>, bool) {
-    match repo.review_threads(number) {
+fn threads_or_rest(repo: &Repo, number: i64, host: &str) -> (Vec<RawThread>, bool) {
+    match repo.review_threads(number, Some(host)) {
         Ok(threads) => (threads, false),
         Err(e) => {
             crate::logging::warn(format!(
@@ -740,7 +759,10 @@ fn threads_or_rest(repo: &Repo, number: i64) -> (Vec<RawThread>, bool) {
                  and nothing will be resolved on this run.",
                 e.last_line()
             ));
-            (threads_from_rest(&repo.pr_review_comments(number)), true)
+            (
+                threads_from_rest(&repo.pr_review_comments(number, host)),
+                true,
+            )
         }
     }
 }
@@ -848,7 +870,7 @@ fn submitted_with_a_body(reviews: Vec<Value>) -> Vec<Value> {
 /// already read past.
 pub fn said_since(repo: &Repo, number: i64, since: &str) -> Result<Vec<Said>> {
     let viewer = repo.viewer_login()?.to_string();
-    let threads = match repo.review_threads(number) {
+    let threads = match repo.review_threads(number, None) {
         Ok(threads) => threads,
         Err(_) => threads_from_rest(&repo.try_pr_review_comments(number)?),
     };

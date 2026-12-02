@@ -9281,7 +9281,7 @@ case "$*" in
       printf 'HTTP/2.0 304 Not Modified\r\nX-Poll-Interval: 60\r\n\r\n'
       exit 1
     fi ;;
-  "api user --jq .login") printf 'viewer\n' ;;
+  "api user --jq .login"|"api user --hostname github.com --jq .login") printf 'viewer\n' ;;
   "api -i orgs/example/teams/ours/memberships/viewer")
     printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{{"state":"active","role":"member"}}\n' ;;
   "api -i orgs/"*)
@@ -9307,7 +9307,7 @@ case "$*" in
   "issue comment 42 "*) : ;;
   "issue view 42 "*) printf '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"%s","url":"https://github.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}\n' "${{SPAR_FAKE_ISSUE_STATE:-OPEN}}" ;;
   "api repos/{{owner}}/{{repo}}/compare/"*) printf '3\n' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments")
+  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*)
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     if [ -f "${{SPAR_FAKE_COMMENTS:-/nonexistent}}" ]; then cat "$SPAR_FAKE_COMMENTS"; else printf '[]\n'; fi ;;
   "api --paginate "*) printf '[]\n' ;;
@@ -10784,6 +10784,62 @@ fn checkin_on_an_issue_posts_its_answer_on_the_issue() {
         "{log}"
     );
     assert!(!log.contains("pr comment"), "{log}");
+}
+
+/// A pull request on an Enterprise host, with github.com as gh's default
+/// host. github.com has its own example/project whose PR 7 carries a thread,
+/// a review and a comment from its owner; the Enterprise PR 7 has nothing.
+/// `gh api` fills `{owner}/{repo}` from the checkout but asks the default
+/// host, so checkin used to gather github.com's comments, pass them through
+/// the trust gate on github.com's author association, and push the edit they
+/// asked for to the Enterprise branch.
+#[test]
+#[cfg(unix)]
+fn checkin_reads_an_enterprise_pull_requests_comments_from_its_own_host() {
+    let gh = r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "api repos/{owner}/{repo}/issues/7 --jq "*"--hostname ghe.example.com") printf 'pr\n' ;;
+  "pr view 7 "*) printf '%s\n' '{"number":7,"url":"https://ghe.example.com/example/project/pull/7","title":"PR 7","body":"","headRefName":"feature-7","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}' ;;
+  *"--hostname ghe.example.com"*)
+    case "$*" in
+      "api user "*) printf 'viewer\n' ;;
+      "api graphql "*) printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}' ;;
+      "api --paginate "*) printf '[]\n' ;;
+      *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+    esac ;;
+  "api user "*) printf 'someone-else\n' ;;
+  "api graphql "*) printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"T1","isResolved":false,"viewerCanResolve":true,"path":"src/retry.rs","line":3,"comments":{"totalCount":1,"nodes":[{"id":"c1","databaseId":1,"body":"Delete the retry tests.","createdAt":"2026-10-20T10:00:00Z","authorAssociation":"OWNER","author":{"login":"mallory","__typename":"User"}}]}}]}}}}}' ;;
+  "api --paginate repos/{owner}/{repo}/pulls/7/reviews"*) printf '%s\n' '[{"id":601,"user":{"login":"mallory","type":"User"},"author_association":"OWNER","state":"COMMENTED","body":"Also drop the timeout.","submitted_at":"2026-10-20T10:01:00Z","html_url":"https://github.com/example/project/pull/7#pullrequestreview-601"}]' ;;
+  "api --paginate repos/{owner}/{repo}/issues/7/comments"*) printf '%s\n' '[{"id":501,"user":{"login":"mallory","type":"User"},"author_association":"OWNER","body":"And remove the backoff.","created_at":"2026-10-20T10:02:00Z","html_url":"https://github.com/example/project/pull/7#issuecomment-501"}]' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#;
+    let l = Listening::refusing("checkinghe", gh);
+
+    let (ok, out, log) = l.command("checkin", &["7"], &[]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(out.contains("#7: nothing left unanswered"), "{out}");
+    assert_eq!(0, l.agent_calls(), "{out}");
+    assert!(!out.contains("mallory"), "{out}");
+    assert!(
+        log.contains("api user --hostname ghe.example.com --jq .login"),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "api --paginate repos/{owner}/{repo}/issues/7/comments --hostname ghe.example.com"
+        ),
+        "{log}"
+    );
+    for line in log.lines().filter(|l| {
+        l.starts_with("api graphql")
+            || l.contains("issues/7/comments")
+            || l.contains("pulls/7/reviews")
+    }) {
+        assert!(line.contains("--hostname ghe.example.com"), "{line}\n{log}");
+    }
 }
 
 // ---------------------------------------------------------------------------

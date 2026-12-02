@@ -694,6 +694,7 @@ fn inner_pr(
     }
     let mut state = IssueRun::new(number, pr.title.clone());
     state.pr = Some(pr.url.clone());
+    let host = host_of(&pr.url, &format!("PR #{number}"))?;
 
     let mut seen = read_answered(repo, number, mode);
     // A person running this is a person looking, which is what the cap waits
@@ -705,7 +706,7 @@ fn inner_pr(
         // `--again` forgets what was answered, never how often.
         seen.automatic = automatic_runs(repo, number);
     }
-    let found = comments::gather(repo, number, true, &seen)?;
+    let found = comments::gather(repo, number, host, true, &seen)?;
     if found.pending.is_empty() {
         report_empty(number, &found);
         state.status = Status::Clean;
@@ -739,6 +740,7 @@ fn inner_pr(
         cfg,
         repo,
         number,
+        host,
         &pr.title,
         &pr.body,
         &found,
@@ -836,9 +838,10 @@ fn inner_issue(
         .first()
         .ok_or_else(|| spar_err!("#{number} is closed"))?;
     let mut state = IssueRun::new(number, issue.title.clone());
+    let host = host_of(&issue.url, &format!("#{number}"))?;
 
     let seen = read_answered(repo, number, mode);
-    let found = comments::gather(repo, number, false, &seen)?;
+    let found = comments::gather(repo, number, host, false, &seen)?;
     if found.pending.is_empty() {
         report_empty(number, &found);
         state.status = Status::Clean;
@@ -855,6 +858,7 @@ fn inner_issue(
         cfg,
         repo,
         number,
+        host,
         &issue.title,
         issue.body_text(),
         &found,
@@ -868,6 +872,17 @@ fn inner_issue(
         true,
     )?;
     Ok(state)
+}
+
+/// The host holding `url`, the pull request or issue `what` names.
+///
+/// Every read and write of a check-in goes there. `gh api` fills
+/// `{owner}/{repo}` from the checkout but asks gh's default host, which can
+/// hold another repository with the same name, and its comments and author
+/// associations would then decide what is changed here.
+fn host_of<'a>(url: &'a str, what: &str) -> Result<&'a str> {
+    crate::repo::host_of(url)
+        .ok_or_else(|| spar_err!("could not tell which GitHub host holds {what} from {url:?}"))
 }
 
 fn report_empty(number: i64, found: &Gathered) {
@@ -900,6 +915,7 @@ fn act(
     cfg: &Config,
     repo: &Repo,
     number: i64,
+    host: &str,
     title: &str,
     description: &str,
     found: &Gathered,
@@ -1075,7 +1091,7 @@ fn act(
     }
 
     // -- say it, then resolve --------------------------------------------
-    post(repo, number, &items, mode, state, &mut seen, on_issue);
+    post(repo, number, host, &items, mode, state, &mut seen, on_issue);
     // Counted when the run had something to say or to push, which is what
     // another bot can answer. A run that judged everything as asking for
     // nothing is the loop ending, not one more turn of it.
@@ -1426,9 +1442,11 @@ fn require_no_unreported_work(
 /// is one somebody has to un-resolve to find out what happened.
 ///
 /// `on_issue` because `gh pr comment` refuses an issue's number.
+#[allow(clippy::too_many_arguments)]
 fn post(
     repo: &Repo,
     number: i64,
+    host: &str,
     items: &[Settled],
     mode: &Mode,
     state: &mut IssueRun,
@@ -1493,7 +1511,7 @@ fn post(
         if text.trim().is_empty() {
             continue;
         }
-        match repo.reply_in_thread(number, root, &text) {
+        match repo.reply_in_thread(number, root, &text, host) {
             Ok(()) => {
                 // Recorded only once the reply is actually up. A run that could
                 // not post has not answered, and recording it would lose the
@@ -1501,7 +1519,7 @@ fn post(
                 seen.seen
                     .insert(item.pending.key.clone(), item.pending.newest.clone());
                 if may_resolve(item, true, mode) {
-                    match repo.resolve_thread(item.pending.thread_id()) {
+                    match repo.resolve_thread(item.pending.thread_id(), host) {
                         Ok(()) => log!("  resolved {}", item.pending.located()),
                         Err(e) => logdim!(
                             "replied on #{number} but could not resolve the thread: {}",
@@ -1525,9 +1543,9 @@ fn post(
         .collect();
     if let Some(text) = summary {
         let posted = if on_issue {
-            repo.comment_issue(number, &text)
+            repo.comment_issue_on(number, &text, Some(host))
         } else {
-            repo.comment_pr(number, &text).map(|_| ())
+            repo.comment_pr_on(number, &text, Some(host)).map(|_| ())
         };
         match posted {
             Ok(()) => {

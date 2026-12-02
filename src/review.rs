@@ -1265,6 +1265,7 @@ fn review_loop(
             e.last_line()
         ))
     })?;
+    require_shared_history(repo, ctx, &base, &base_ref)?;
     // Never the agent that made the last commit, on entry and after every
     // round. An approval or a deadlock ends the round with nothing edited, so
     // those paths persist it unchanged.
@@ -1678,6 +1679,40 @@ fn review_loop(
         &audited_head,
         &published_head,
         &base_ref,
+    )
+}
+
+/// Fails unless the PR head and `base_ref` have a merge base in this clone.
+///
+/// The reviewer diffs `base_ref...HEAD`, which fails without one, and a
+/// reviewer can approve after its diff failed. A shallow clone is the usual
+/// way to get here: it can hold both tips and none of the history between them.
+fn require_shared_history(repo: &Repo, ctx: &LoopCtx, base: &str, base_ref: &str) -> Result<()> {
+    let pr = ctx.pr_number;
+    let shared = repo
+        .shares_history_checked(&ctx.work_dir, base_ref, "HEAD")
+        .map_err(|e| {
+            e.with_message(format!(
+                "could not compare PR #{pr} with `{base}`, the base selected for it: {} PR #{pr} \
+                 was not reviewed or merged.",
+                e.last_line()
+            ))
+        })?;
+    if shared {
+        return Ok(());
+    }
+    if matches!(repo.is_shallow_checked(&ctx.work_dir), Ok(true)) {
+        bail!(
+            "PR #{pr} and `{base}`, the base selected for it, share no history in this shallow \
+             clone, so the review could not compare them. Fetch the missing history with `git \
+             fetch --unshallow origin` in {}, or `git fetch --deepen=<commits> origin` for part \
+             of it, then run spar again. PR #{pr} was not reviewed or merged.",
+            repo.root().display()
+        );
+    }
+    bail!(
+        "PR #{pr} and `{base}`, the base selected for it, share no history, so the review could \
+         not compare them. PR #{pr} was not reviewed or merged."
     )
 }
 

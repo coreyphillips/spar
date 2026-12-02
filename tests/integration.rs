@@ -2462,12 +2462,29 @@ esac
     );
 }
 
-/// `spar resume 42 --base <base>` with auto-merge on, where PR #42's branch
-/// was built on `release/current`. Origin has that branch and this clone has
-/// never fetched it. `agent` is the body of both agents' script, with `DIR`
-/// standing for the fixture directory. Returns the fixture and what spar said.
+/// The clone `resume_onto_release` resumes from.
 #[cfg(unix)]
-fn resume_onto_unfetched_release(tag: &str, base: &str, agent: &str) -> (Fixture, bool, String) {
+#[derive(Clone, Copy)]
+enum ReleaseClone {
+    /// The work tree that pushed both branches, with `release/current` never
+    /// fetched.
+    Unfetched,
+    /// A `--depth 1` clone of origin, which has both tips and none of the
+    /// history joining them.
+    Shallow,
+}
+
+/// `spar resume 42 --base <base>` with auto-merge on, where PR #42's branch
+/// is one commit ahead of `release/current` on origin. `agent` is the body of
+/// both agents' script, with `DIR` standing for the fixture directory. Returns
+/// the fixture and what spar said.
+#[cfg(unix)]
+fn resume_onto_release(
+    tag: &str,
+    clone: ReleaseClone,
+    base: &str,
+    agent: &str,
+) -> (Fixture, bool, String) {
     let fx = repo(tag);
     git(&fx.work, &["checkout", "-q", "-b", "release/current"]);
     commit(&fx.work, "release.txt", "release\n", "Start the release");
@@ -2475,13 +2492,51 @@ fn resume_onto_unfetched_release(tag: &str, base: &str, agent: &str) -> (Fixture
     git(&fx.work, &["checkout", "-q", "-b", "feature"]);
     commit(&fx.work, "feature.txt", "feature\n", "Add the feature");
     git(&fx.work, &["push", "-q", "origin", "feature"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]);
     git(&fx.work, &["checkout", "-q", "main"]);
-    git(&fx.work, &["branch", "-q", "-D", "release/current"]);
-    git(
-        &fx.work,
-        &["update-ref", "-d", "refs/remotes/origin/release/current"],
-    );
-    assert!(git(&fx.work, &["for-each-ref", "refs/remotes/origin/release"]).is_empty());
+    let checkout = match clone {
+        ReleaseClone::Unfetched => {
+            git(&fx.work, &["branch", "-q", "-D", "release/current"]);
+            git(
+                &fx.work,
+                &["update-ref", "-d", "refs/remotes/origin/release/current"],
+            );
+            assert!(git(&fx.work, &["for-each-ref", "refs/remotes/origin/release"]).is_empty());
+            fx.work.clone()
+        }
+        ReleaseClone::Shallow => {
+            // A local path ignores --depth, so the clone goes over a URL.
+            let url = format!("file://{}", fx.dir.join("origin.git").display());
+            let shallow = fx.dir.join("shallow");
+            git(
+                &fx.dir,
+                &[
+                    "clone",
+                    "-q",
+                    "--depth",
+                    "1",
+                    "--no-single-branch",
+                    &url,
+                    shallow.to_str().unwrap(),
+                ],
+            );
+            git(&shallow, &["config", "user.email", "spar@example.invalid"]);
+            git(&shallow, &["config", "user.name", "spar test"]);
+            git(&shallow, &["config", "commit.gpgsign", "false"]);
+            git(
+                &shallow,
+                &["rev-parse", "--verify", "origin/release/current"],
+            );
+            git(&shallow, &["rev-parse", "--verify", "origin/feature"]);
+            let joined = Command::new("git")
+                .args(["merge-base", "origin/release/current", "origin/feature"])
+                .current_dir(&shallow)
+                .output()
+                .unwrap();
+            assert!(!joined.status.success(), "the clone is not shallow enough");
+            shallow
+        }
+    };
 
     let bin = fx.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -2490,13 +2545,16 @@ printf '%s\n' "$*" >> DIR/gh.log
 case "$1 $2" in
   "api "*) printf 'pr\n' ;;
   "pr view")
-    printf '%s\n' '{"number":42,"url":"https://example.invalid/pr/42","title":"Test PR","headRefName":"feature","baseRefName":"release/current","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
+    printf '%s\n' '{"number":42,"url":"https://example.invalid/pr/42","title":"Test PR","headRefName":"feature","headRefOid":"HEAD_OID","baseRefName":"release/current","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
     ;;
   *) printf '[]\n' ;;
 esac
 "#;
     let dir = fx.dir.to_str().unwrap();
-    executable(&bin.join("gh"), &gh.replace("DIR", dir));
+    executable(
+        &bin.join("gh"),
+        &gh.replace("DIR", dir).replace("HEAD_OID", head.trim()),
+    );
     let script = bin.join("agent");
     executable(&script, &agent.replace("DIR", dir));
     let config = fx.dir.join("spar.toml");
@@ -2521,7 +2579,7 @@ esac
             "--config",
             config.to_str().unwrap(),
             "--repo",
-            fx.work.to_str().unwrap(),
+            checkout.to_str().unwrap(),
         ],
         &fx.dir,
         &bin,
@@ -2532,8 +2590,9 @@ esac
 #[cfg(unix)]
 #[test]
 fn resuming_onto_an_unfetched_base_fetches_it_before_review() {
-    let (fx, ok, said) = resume_onto_unfetched_release(
+    let (fx, ok, said) = resume_onto_release(
         "resume-unfetched-base",
+        ReleaseClone::Unfetched,
         "release/current",
         r#"#!/bin/sh
 printf '%s\n' "$1" >> DIR/prompts.log
@@ -2562,8 +2621,9 @@ exit 1
 #[cfg(unix)]
 #[test]
 fn resuming_onto_a_base_that_does_not_resolve_reviews_and_merges_nothing() {
-    let (fx, ok, said) = resume_onto_unfetched_release(
+    let (fx, ok, said) = resume_onto_release(
         "resume-unresolved-base",
+        ReleaseClone::Unfetched,
         "release/missing",
         r#"#!/bin/sh
 printf '%s\n' "$1" >> DIR/prompts.log
@@ -2580,6 +2640,35 @@ printf '%s\n' '{"verdict":"approve","next_action":"merge","summary":"Looks fine"
         said.contains("could not resolve `release/missing`, the base selected for PR #42"),
         "{said}"
     );
+    assert!(said.contains("was not reviewed or merged"), "{said}");
+    let calls = std::fs::read_to_string(fx.dir.join("gh.log")).unwrap_or_default();
+    assert!(!calls.contains("pr merge"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn resuming_in_a_shallow_clone_without_a_merge_base_reviews_and_merges_nothing() {
+    let (fx, ok, said) = resume_onto_release(
+        "resume-shallow-base",
+        ReleaseClone::Shallow,
+        "release/current",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> DIR/prompts.log
+git diff --name-only origin/release/current...HEAD >> DIR/diff 2>&1
+printf '%s\n' '{"verdict":"approve","next_action":"merge","summary":"Looks fine","findings":[]}'
+"#,
+    );
+
+    assert!(!ok, "{said}");
+    assert!(
+        !fx.dir.join("prompts.log").exists(),
+        "an agent ran:\n{said}"
+    );
+    assert!(
+        said.contains("PR #42 and `release/current`, the base selected for it, share no history"),
+        "{said}"
+    );
+    assert!(said.contains("git fetch --unshallow origin"), "{said}");
     assert!(said.contains("was not reviewed or merged"), "{said}");
     let calls = std::fs::read_to_string(fx.dir.join("gh.log")).unwrap_or_default();
     assert!(!calls.contains("pr merge"), "{calls}");

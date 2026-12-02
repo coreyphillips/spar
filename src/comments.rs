@@ -17,7 +17,7 @@ use crate::config::{Access, Trust};
 use crate::error::Result;
 pub use crate::model::Author;
 use crate::model::{login_of, Answered, Issue, IssueComment};
-use crate::repo::{on_host, parse_comment_pages, Repo, COMMENT_MARKER, STATE_MARKER};
+use crate::repo::{on_host, Repo, COMMENT_MARKER, STATE_MARKER};
 use crate::{logdim, logwarn, spar_err};
 
 const THREADS_QUERY: &str = "\
@@ -144,48 +144,45 @@ pub struct RawThread {
 /// pull request as answered when it has not read it.
 ///
 /// A GraphQL error exits `gh` non-zero, so the caller sees an `Err` before it
-/// ever reaches this. An error is an error, never an empty list.
-pub fn parse_review_threads(text: &str) -> Vec<RawThread> {
+/// ever reaches this. A zero exit is not proof of an answer, though: a page
+/// without `reviewThreads.nodes`, or with nodes that do not parse, is an error
+/// too, so the caller falls back to REST instead of reading no threads. Only
+/// an explicit empty `nodes` array is an empty list.
+pub fn parse_review_threads(text: &str) -> Result<Vec<RawThread>> {
+    // No `default` and no `Option` on the path down: a missing or null field
+    // fails the page.
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct Page {
-        #[serde(default)]
-        data: Option<PageData>,
+        data: PageData,
     }
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct PageData {
-        #[serde(default)]
-        repository: Option<PageRepo>,
+        repository: PageRepo,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PageRepo {
-        #[serde(default)]
-        pull_request: Option<PagePr>,
+        pull_request: PagePr,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PagePr {
-        #[serde(default)]
-        review_threads: Option<ThreadNodes>,
+        review_threads: ThreadNodes,
     }
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct ThreadNodes {
-        #[serde(default)]
         nodes: Vec<RawThread>,
     }
 
-    parse_comment_pages(text)
-        .into_iter()
-        .filter_map(|page| serde_json::from_value::<Page>(page).ok())
-        .filter_map(|p| p.data)
-        .filter_map(|d| d.repository)
-        .filter_map(|r| r.pull_request)
-        .filter_map(|pr| pr.review_threads)
-        .flat_map(|t| t.nodes)
-        .collect()
+    if text.trim().is_empty() {
+        return Err(spar_err!("GitHub returned no review thread data"));
+    }
+    let mut out = Vec::new();
+    for page in serde_json::Deserializer::from_str(text.trim()).into_iter::<Page>() {
+        let page = page.map_err(|e| spar_err!("unreadable review threads page: {e}"))?;
+        out.extend(page.data.repository.pull_request.review_threads.nodes);
+    }
+    Ok(out)
 }
 
 /// Rebuild threads from the REST inline comments, for a host where the GraphQL
@@ -282,8 +279,7 @@ impl Repo {
     /// or to gh's default host for `None`, which is not always the checkout's.
     ///
     /// `--paginate` works because the query declares `$endCursor` and returns
-    /// `pageInfo`, and each page arrives as its own JSON document, which is the
-    /// shape `parse_comment_pages` already flattens.
+    /// `pageInfo`, and each page arrives as its own JSON document.
     pub fn review_threads(&self, number: i64, host: Option<&str>) -> Result<Vec<RawThread>> {
         let number = format!("number={number}");
         let query = format!("query={THREADS_QUERY}");
@@ -302,7 +298,7 @@ impl Repo {
             ],
         ]
         .concat())?;
-        Ok(parse_review_threads(&text))
+        parse_review_threads(&text)
     }
 
     /// Submitted review bodies on `host`. There is no thread to reply into, so
@@ -1624,7 +1620,7 @@ mod tests {
             {"id":"T1","comments":{"totalCount":1,"nodes":[
               {"id":"c1","body":"x","author":{"login":"rearden-grok","__typename":"Bot"}}]}}
         ]}}}}}"#;
-        let threads = parse_review_threads(page);
+        let threads = parse_review_threads(page).unwrap();
         assert!(threads[0].comments.nodes[0].is_automated());
 
         let rows: Vec<Value> = serde_json::from_str(
@@ -1779,9 +1775,9 @@ mod tests {
     /// is indistinguishable from "nothing to answer", which is the one answer
     /// that makes spar report a pull request as answered without reading it.
     #[test]
-    fn graphql_pages_are_flattened_and_nonsense_yields_nothing() {
+    fn graphql_pages_are_flattened_and_nonsense_is_an_error() {
         const REAL: &str = r#"{"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [{"id": "PRRT_kwABC", "isResolved": false, "isOutdated": false, "viewerCanResolve": true, "path": "src/x.rs", "line": 91, "comments": {"totalCount": 1, "nodes": [{"id": "PRRC_kw1", "databaseId": 5455795654, "body": "the guard is inverted", "url": "https://example.invalid/1", "createdAt": "2026-01-02T03:04:05Z", "diffHunk": "@@ -1 +1 @@", "isMinimized": false, "authorAssociation": "COLLABORATOR", "author": {"login": "alice"}}]}}]}}}}}"#;
-        let threads = parse_review_threads(REAL);
+        let threads = parse_review_threads(REAL).unwrap();
         assert_eq!(1, threads.len());
         assert_eq!("PRRT_kwABC", threads[0].id);
         assert!(threads[0].viewer_can_resolve);
@@ -1789,9 +1785,40 @@ mod tests {
         assert_eq!("alice", threads[0].comments.nodes[0].login());
         assert_eq!(Some(5455795654), threads[0].comments.nodes[0].database_id);
 
-        assert!(parse_review_threads("").is_empty());
-        assert!(parse_review_threads("not json at all").is_empty());
-        assert!(parse_review_threads(r#"{"errors":[{"message":"nope"}]}"#).is_empty());
+        for nonsense in [
+            "",
+            "not json at all",
+            r#"{"errors":[{"message":"nope"}]}"#,
+            r#"{"data":{"repository":null}}"#,
+            r#"{"data":{"repository":{"pullRequest":null}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":null}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":null}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[null]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":"T1"}}}}}"#,
+        ] {
+            assert!(parse_review_threads(nonsense).is_err(), "{nonsense}");
+        }
+    }
+
+    /// An empty list is a read that found nothing, not a failed one.
+    #[test]
+    fn an_explicitly_empty_thread_list_is_read_as_no_threads() {
+        let page = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#;
+        assert!(parse_review_threads(page).unwrap().is_empty());
+    }
+
+    /// One page without its threads is a failed read, even when the others
+    /// have theirs: what it would have held was never seen.
+    #[test]
+    fn a_later_page_without_its_threads_fails_the_whole_read() {
+        let good =
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1"}]}}}}}"#;
+        let bad = r#"{"data":{"repository":{"pullRequest":{}}}}"#;
+        assert!(parse_review_threads(&format!("{good}\n{bad}")).is_err());
+        assert!(parse_review_threads(&format!("{bad}\n{good}")).is_err());
+        assert!(parse_review_threads(&format!("{good}\nnot json")).is_err());
     }
 
     /// Two pages, which is what `--paginate` produces past fifty threads.
@@ -1803,7 +1830,7 @@ mod tests {
                   "nodes":[{{"id":"{id}","comments":{{"totalCount":0,"nodes":[]}}}}]}}}}}}}}}}"#
             )
         };
-        let threads = parse_review_threads(&format!("{}\n{}", page("T1"), page("T2")));
+        let threads = parse_review_threads(&format!("{}\n{}", page("T1"), page("T2"))).unwrap();
         assert_eq!(2, threads.len());
         assert_eq!("T2", threads[1].id);
     }

@@ -1039,7 +1039,10 @@ pub fn resume_pr(
     // authenticated user's own fork, such as one spar opened after origin
     // refused it, carries on like any other.
     let Some(target) = repo.pr_push_target(&pr) else {
-        log!("PR #{pr_number} comes from a fork, reviewing it without changing it");
+        log!(
+            "PR #{pr_number} {}. Reviewing it without changing it.",
+            Repo::no_push_reason(&pr)
+        );
         return crate::review_only::review_pr(
             agents,
             cfg,

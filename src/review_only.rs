@@ -269,6 +269,7 @@ fn comparable_base(repo: &Repo, work_dir: &Path, pr: i64, base: &str) -> Result<
         work_dir,
         pr,
         base,
+        &crate::repo::PushTarget::Origin,
         &format!("PR #{pr} was not reviewed, and nothing was posted to it."),
     )
 }

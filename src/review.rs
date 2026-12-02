@@ -1039,7 +1039,10 @@ pub fn resume_pr(
     // authenticated user's own fork, such as one spar opened after origin
     // refused it, carries on like any other.
     let Some(target) = repo.pr_push_target(&pr) else {
-        log!("PR #{pr_number} comes from a fork, reviewing it without changing it");
+        log!(
+            "PR #{pr_number} {}. Reviewing it without changing it.",
+            Repo::no_push_reason(&pr)
+        );
         return crate::review_only::review_pr(
             agents,
             cfg,
@@ -1263,6 +1266,7 @@ fn review_loop(
         &ctx.work_dir,
         pr,
         &base,
+        &ctx.target,
         &format!("PR #{pr} was not reviewed or merged."),
     )?;
     // Never the agent that made the last commit, on entry and after every
@@ -1695,14 +1699,17 @@ pub(crate) fn comparable_base(
     work_dir: &Path,
     pr: i64,
     base: &str,
+    target: &PushTarget,
     untouched: &str,
 ) -> Result<String> {
-    let base_ref = repo.resolve_base_ref(work_dir, base).map_err(|e| {
-        e.with_message(format!(
-            "could not resolve `{base}`, the base selected for PR #{pr}: {} {untouched}",
-            e.last_line()
-        ))
-    })?;
+    let base_ref = repo
+        .resolve_base_ref_for(work_dir, base, target)
+        .map_err(|e| {
+            e.with_message(format!(
+                "could not resolve `{base}`, the base selected for PR #{pr}: {} {untouched}",
+                e.last_line()
+            ))
+        })?;
     let shared = repo
         .shares_history_checked(work_dir, &base_ref, "HEAD")
         .map_err(|e| {

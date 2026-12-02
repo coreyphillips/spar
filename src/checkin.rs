@@ -328,7 +328,7 @@ pub fn allowed(
     if !can_push {
         return (
             Ask::Answer,
-            Some("the branch is on a fork, so spar cannot push to it".into()),
+            Some("spar cannot push to the pull request's branch".into()),
         );
     }
     let cannot_write = |login: &str| {
@@ -755,9 +755,27 @@ fn inner_pr(
             let (dir, branch) = repo.worktree_for_pr(&pr, &target)?;
             (dir, Some((branch, target)))
         }
+        // `refs/pull/N/head` is only this pull request on a remote that is
+        // its repository.
+        None if !pr.is_cross_repository => {
+            let Some(remote) = repo.pr_read_remote(&pr) else {
+                bail!(
+                    "PR #{number} has its branch in a repository spar could not confirm is \
+                     origin, and no remote here names it. Nothing was pushed and its comments \
+                     were not answered. Run checkin from a checkout with a remote for the pull \
+                     request's repository."
+                )
+            };
+            log!(
+                "PR #{number} {}. Answering the comments from {remote}.",
+                Repo::no_push_reason(&pr)
+            );
+            (repo.worktree_for_pr_head_from(number, &remote)?, None)
+        }
         None => {
             log!(
-                "PR #{number} comes from a fork, so nothing can be pushed. Answering the comments."
+                "PR #{number} {}. Answering the comments.",
+                Repo::no_push_reason(&pr)
             );
             (repo.worktree_for_pr_head(number)?, None)
         }
@@ -1331,9 +1349,11 @@ fn implement(
         return Ok(FixPublication::NoCommit);
     }
     let Some((branch, target)) = branch else {
-        downgrade(items, "the branch is on a fork, so spar cannot push to it");
+        downgrade(items, "spar cannot push to the pull request's branch");
         return Ok(FixPublication::Unpublished(
-            "the local fix commit could not be pushed because the branch is on a fork".into(),
+            "the local fix commit could not be pushed because spar cannot push to the pull \
+             request's branch"
+                .into(),
         ));
     };
 

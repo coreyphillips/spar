@@ -11057,6 +11057,27 @@ fn checkin_fails_when_the_comments_cannot_be_read() {
     assert_eq!(0, l.agent_calls(), "{out}");
 }
 
+/// gh prints each page as it reads it, so a read that fails on a later page
+/// has comments on stdout. The error names gh's failure and none of them.
+#[test]
+#[cfg(unix)]
+fn a_failed_comments_read_reports_the_error_and_not_a_page_already_read() {
+    let page = r#"printf '%s\n' '[{"id":1,"body":"private review feedback","user":{"login":"someone","type":"User"},"author_association":"MEMBER","created_at":"2026-01-01T00:00:00Z","html_url":"https://github.com/example/project/pull/7#issuecomment-1"}]'; printf 'HTTP 502: Bad Gateway\n' >&2; exit 1"#;
+    let l = Listening::refusing(
+        "checkincommentspagefail",
+        &checkin_reads_gh(NO_THREADS, NO_ROWS, NO_ROWS, page),
+    );
+
+    let (ok, out, log) = l.command("checkin", &["7", "--quiet"], &[]);
+
+    assert!(!ok, "{out}\n{log}");
+    assert!(
+        out.contains("could not read the comments on #7: HTTP 502: Bad Gateway"),
+        "{out}"
+    );
+    assert!(!out.contains("private review feedback"), "{out}");
+}
+
 /// The same for the review bodies.
 #[test]
 #[cfg(unix)]

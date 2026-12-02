@@ -2151,6 +2151,100 @@ exit 1
         .any(|entry| entry.title == "Legacy point"));
 }
 
+/// PR #42 is on `someone`'s fork on an Enterprise host, and gh's default host
+/// is signed in as another account. Origin is a `file://` URL so the fork's
+/// URL, built from origin's, reaches a local bare repository.
+#[cfg(unix)]
+#[test]
+fn resume_checks_fork_ownership_on_the_pull_requests_host() {
+    let fx = repo("enterprise-fork-resume");
+    let origin = fx.dir.join("example/project.git");
+    let fork = fx.dir.join("someone/project.git");
+    for bare in [&origin, &fork] {
+        std::fs::create_dir_all(bare).unwrap();
+        git(bare, &["init", "--bare", "-b", "main"]);
+    }
+    let origin_url = format!("file://{}", origin.display());
+    git(&fx.work, &["remote", "set-url", "origin", &origin_url]);
+    git(&fx.work, &["push", "-q", "origin", "main"]);
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "from the fork\n", "Fork work");
+    git(
+        &fx.work,
+        &[
+            "push",
+            "-q",
+            fork.to_str().unwrap(),
+            "feature:refs/heads/feature",
+        ],
+    );
+    let fork_head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.dir.join("gh.log");
+    executable(
+        &bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  "api user --hostname ghe.example.com --jq .login") printf 'someone\n' ;;
+  "api user --jq .login") printf 'default-account\n' ;;
+  "pr view 42 "*) printf '%s\n' '{{"number":42,"url":"https://ghe.example.com/example/project/pull/42","title":"Fork PR","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":true,"headRepositoryOwner":{{"login":"someone"}},"headRepository":{{"name":"project"}}}}' ;;
+  "api "*) printf 'pr\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            log.display()
+        ),
+    );
+    let failing = bin.join("agent");
+    executable(&failing, "#!/bin/sh\nexit 1\n");
+    let config = fx.dir.join("spar.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nkeep_worktrees = true\n\
+             [style]\npr_comments = \"none\"\n",
+            failing.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let (_, out, err) = spar_with_path(
+        &[
+            "resume",
+            "42",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    let said = format!("{out}{err}");
+    assert!(!said.contains("comes from a fork"), "{said}");
+    assert!(
+        said.contains("PR #42: no prior spar state, starting fresh"),
+        "{said}"
+    );
+    assert_eq!(
+        fork_head,
+        git(&review_worktree(&fx), &["rev-parse", "HEAD"]).trim()
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("api user --hostname ghe.example.com --jq .login"),
+        "{calls}"
+    );
+}
+
 /// `spar <args>` against PR #70, which closes `links`, where #42 is an issue
 /// and every local issue reads as "Requirements of local issue N". Returns
 /// every prompt the reviewers were given, and the run's output. Each reviewer

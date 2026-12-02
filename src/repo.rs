@@ -5454,8 +5454,10 @@ impl Repo {
         if !pr.is_cross_repository {
             return Some(PushTarget::Origin);
         }
-        let viewer = self.viewer_login().ok()?;
-        own_fork_target(pr, viewer, &self.origin_push_url())
+        // On the pull request's host: `pr_view` asks the remote's, but
+        // `viewer_login` asks gh's default host, which can be another account.
+        let viewer = self.login_on(host_of(&pr.url)).ok()?;
+        own_fork_target(pr, &viewer, &self.origin_push_url())
     }
 
     fn wait_for_fork(&self, fork: &Fork) -> Result<()> {

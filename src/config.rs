@@ -269,17 +269,28 @@ impl StateStore {
 /// reach a prompt.
 ///
 /// The default is not timidity. Acting on a comment means a commit pushed to a
-/// branch because somebody typed a sentence, and `authorAssociation` is one
-/// field GitHub already returns on every comment endpoint that says whether
-/// they can write to this repository at all. Everybody is still answered in
+/// branch because somebody typed a sentence. Everybody is still answered in
 /// words either way; this governs only whether a comment can produce a commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trust {
-    /// Anybody GitHub says can write here: OWNER, MEMBER, COLLABORATOR.
+    /// Anybody GitHub says can write here: OWNER, MEMBER or COLLABORATOR, and,
+    /// before a commit, a role on the repository confirmed to allow a push.
     Write,
     /// Anybody at all. Both agents still have to agree before anything changes.
     Anyone,
+}
+
+/// What GitHub says somebody's effective role on a repository lets them do,
+/// as far as a commit is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Write, Maintain or Admin, or a custom role built on one of them.
+    Write,
+    /// Read, Triage, or nothing.
+    Below,
+    /// GitHub did not say.
+    Unknown,
 }
 
 impl std::fmt::Display for Trust {
@@ -292,15 +303,27 @@ impl std::fmt::Display for Trust {
 }
 
 impl Trust {
-    /// Whether a comment from somebody with this association may produce a
-    /// commit.
-    pub fn may_act_on(self, association: &str) -> bool {
+    /// Whether this setting lets an author with this association through.
+    ///
+    /// The whole test for a comment that only reaches a prompt. Not enough
+    /// for one that can produce a commit: GitHub calls every organization
+    /// member MEMBER, including one whose role here is Read.
+    pub fn admits(self, association: &str) -> bool {
         match self {
             Trust::Anyone => true,
             Trust::Write => matches!(
                 association.trim().to_uppercase().as_str(),
                 "OWNER" | "MEMBER" | "COLLABORATOR"
             ),
+        }
+    }
+
+    /// Whether a comment may produce a commit, given its author's association
+    /// and the access GitHub confirmed they have on the repository.
+    pub fn may_act_on(self, association: &str, access: Access) -> bool {
+        match self {
+            Trust::Anyone => true,
+            Trust::Write => self.admits(association) && access == Access::Write,
         }
     }
 }

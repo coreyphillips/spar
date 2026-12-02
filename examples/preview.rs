@@ -552,6 +552,7 @@ fn settled(
             association: "COLLABORATOR".into(),
             gate_author: author.into(),
             gate_association: "COLLABORATOR".into(),
+            gate_authors: vec![author.into()],
             body: String::new(),
             file,
             line,

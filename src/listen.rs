@@ -1413,27 +1413,30 @@ fn facts(
             let record = repo.read_review_record(number);
             let posted = record.as_ref().is_some_and(|r| r.posted);
             let pending = review_pending(&row.review_requests, viewer, &in_team);
+            // Everything below is read from the pull request's own address, as
+            // the second look reads it. gh's default host can lack the
+            // repository, or hold another pull request with the same number.
+            let home = || {
+                pr_home(&row.url, number).ok_or_else(|| {
+                    spar_err!(
+                        "could not tell which repository holds PR #{number} from its address {:?}",
+                        row.url
+                    )
+                })
+            };
             // Only an open request can have been answered, and only by a
             // review somebody saw, so the timeline is read for nothing else.
-            let answered = pending
-                && record.as_ref().filter(|r| r.posted).is_some_and(|r| {
-                    repo.review_requests_made(number).is_some_and(|made| {
-                        request_answered(&made, viewer, &in_team, &r.reviewed_at)
-                    })
-                });
+            let answered = match record.as_ref().filter(|r| r.posted) {
+                Some(r) if pending => repo
+                    .review_requests_made(number, &home()?)
+                    .is_some_and(|made| request_answered(&made, viewer, &in_team, &r.reviewed_at)),
+                _ => false,
+            };
             // Read, not believed: the thread may have begun with a mention
             // long before the review on record.
             let mentioned = match record.as_ref().filter(|r| r.posted) {
                 Some(r) if mention => {
-                    // From the pull request's own address, as the second look
-                    // reads it: gh's default host can lack the repository.
-                    let home = pr_home(&row.url, number).ok_or_else(|| {
-                        spar_err!(
-                            "could not tell which repository holds PR #{number} from its address \
-                             {:?}",
-                            row.url
-                        )
-                    })?;
+                    let home = home()?;
                     let mut rows = repo.review_comments_at(number, &home)?;
                     rows.extend(repo.reviews_at(number, &home)?);
                     rows.extend(repo.issue_comments_at(number, &home)?);

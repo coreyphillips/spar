@@ -11020,6 +11020,70 @@ fn listen_schedules_a_second_look_for_an_enterprise_mention() {
     assert_eq!(0, l.agent_calls(), "{out}");
 }
 
+/// The reproduction from #303: PR 5 on an Enterprise host asks the viewer for
+/// a review made after the review on record. gh's default host, github.com,
+/// has a same-named PR 5 whose request for the viewer is older than that
+/// review, and reading its timeline took the open request for one already
+/// answered.
+#[test]
+#[cfg(unix)]
+fn listen_reads_an_enterprise_review_request_from_that_host() {
+    let l = Listening::refusing("listenghereq", "");
+    let head = work_head(&l);
+    let timeline = |at: &str| {
+        serde_json::json!({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": [
+            {"createdAt": at, "requestedReviewer": {"login": "viewer"}}
+        ]}}}}})
+        .to_string()
+    };
+    let (newer, older) = (
+        timeline("2026-01-02T09:00:00Z"),
+        timeline("2025-12-31T09:00:00Z"),
+    );
+    l.with_gh(&format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "repo view --json nameWithOwner --jq .nameWithOwner") printf 'example/project\n' ;;
+  "pr view 5 --json number,title,headRefOid,"*) printf '%s\n' '{{"number":5,"title":"PR 5","headRefOid":"{head}","updatedAt":"2026-10-20T10:00:00Z","author":{{"login":"alice"}},"isDraft":false,"isCrossRepository":false,"reviewRequests":[{{"__typename":"User","login":"viewer"}}],"assignees":[],"state":"OPEN","url":"https://ghe.example.com/example/project/pull/5"}}' ;;
+  "api repos/{{owner}}/{{repo}}/issues/5 --jq "*"--hostname ghe.example.com") printf 'pr\n' ;;
+  "api user --hostname ghe.example.com --jq .login") printf 'viewer\n' ;;
+  "api -i repos/{{owner}}/{{repo}}/notifications?"*" --hostname ghe.example.com")
+    printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n'
+    printf '%s\n' '[{{"id":"1","unread":true,"reason":"review_requested","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"PR 5","url":"https://ghe.example.com/api/v3/repos/example/project/pulls/5","latest_comment_url":null,"type":"PullRequest"}}}}]' ;;
+  "api graphql --hostname ghe.example.com -f owner=example -f repo=project -F number=5 -f query="*REVIEW_REQUESTED_EVENT*)
+    printf '%s\n' '{newer}' ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api graphql "*REVIEW_REQUESTED_EVENT*) printf '%s\n' '{older}' ;;
+  "api user --jq .login") printf 'someone-else\n' ;;
+  "api -i "*) printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{{"message":"Not Found"}}\n'; exit 1 ;;
+  "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    ));
+    write_record(&l.fx, 5, &blocking_record(&head));
+
+    let (ok, out, log) = l.run(&["5", "--once", "--dry-run", "--since", "1d"]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(
+        out.contains(
+            "#5: would take a second look after a review request, dry run so nothing runs"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("is the one on record"), "{out}");
+    assert!(
+        log.contains(
+            "api graphql --hostname ghe.example.com -f owner=example -f repo=project -F number=5"
+        ),
+        "{log}"
+    );
+    asked_enterprise_only(&log);
+    assert_eq!(0, l.agent_calls(), "{out}");
+}
+
 /// An Enterprise issue mention is answered from the issue on that host and
 /// posted there. gh's default host has no such repository, and a same-numbered
 /// issue there must never be what the answer is drawn from.

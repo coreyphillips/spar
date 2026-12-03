@@ -10491,11 +10491,17 @@ pub fn merged_ref(number: i64) -> String {
 /// Whether two refs cannot both exist because one would be a directory
 /// holding the other, as `a/b` and `a/b/c` would. Case is ignored, because a
 /// case-insensitive filesystem also keeps `A/b/c` out of a loose `a/b`.
+/// Lowercasing alone keeps `ς` and `σ` apart, which the filesystem does not.
 fn refs_collide(a: &str, b: &str) -> bool {
+    let fold = |s: &str| -> String {
+        s.chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
     let nested = |outer: &str, inner: &str| {
-        inner
-            .to_lowercase()
-            .strip_prefix(&outer.to_lowercase())
+        fold(inner)
+            .strip_prefix(&fold(outer))
             .is_some_and(|rest| rest.starts_with('/'))
     };
     nested(a, b) || nested(b, a)
@@ -13989,6 +13995,7 @@ mod tests {
         assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/a/b"));
         assert!(refs_collide("refs/spar/fork/a/b/c", "refs/spar/fork/a"));
         assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/A/b"));
+        assert!(refs_collide("refs/spar/fork/ς", "refs/spar/fork/σ/current"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/A"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a-b"));

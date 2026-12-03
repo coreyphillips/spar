@@ -1805,7 +1805,7 @@ pub struct HeadRepository {
 /// The fields a sweep reads from `gh pr list` and `gh pr view`: enough to
 /// notice a head that moved, a review request, an assignment, and a close.
 pub const PR_SWEEP_FIELDS: &str =
-    "number,title,headRefOid,updatedAt,author,isDraft,isCrossRepository,reviewRequests,assignees,state";
+    "number,title,headRefOid,updatedAt,author,isDraft,isCrossRepository,reviewRequests,assignees,state,url";
 
 /// One row of `gh pr list --json PR_SWEEP_FIELDS`, or of `gh pr view` with
 /// the same fields.
@@ -1832,6 +1832,9 @@ pub struct PrSweepRow {
     /// OPEN, CLOSED, or MERGED.
     #[serde(default)]
     pub state: String,
+    /// Where the pull request lives, which names its host and repository.
+    #[serde(default)]
+    pub url: String,
 }
 
 /// A user in a `reviewRequests` or `assignees` array. A team entry has `name`

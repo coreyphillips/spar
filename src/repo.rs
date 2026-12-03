@@ -5597,14 +5597,21 @@ impl Repo {
     /// `gh api -i`: the status line and headers with the body, and the exit
     /// code ignored on purpose. A `304 Not Modified`, which is the answer a
     /// conditional poll wants, makes gh exit 1 while printing exactly what is
-    /// needed. Only a spawn failure or a timeout is an error here.
+    /// needed. Only a spawn failure, a timeout, or not knowing this checkout's
+    /// host is an error here.
+    ///
+    /// Sent to this checkout's host, which every caller asks about. gh ignores
+    /// `--hostname` for a full URL, such as a next page's.
     pub fn gh_api_raw(&self, endpoint: &str, headers: &[(&str, &str)]) -> Result<ApiResponse> {
+        let host = self.github_host()?;
         let mut argv = vec!["gh".to_string(), "api".to_string(), "-i".to_string()];
         for (name, value) in headers {
             argv.push("-H".to_string());
             argv.push(format!("{name}: {value}"));
         }
         argv.push(endpoint.to_string());
+        argv.push("--hostname".to_string());
+        argv.push(host.to_string());
         let out = proc::exec(
             &argv,
             &ExecOpts::new()
@@ -5692,6 +5699,9 @@ impl Repo {
     /// this is the only way `spar listen` learns that somebody assigned an
     /// issue to themselves.
     pub fn sweep_assigned_issues(&self, login: &str) -> Result<Vec<crate::model::AssignedIssue>> {
+        // On this checkout's host, where `login` is: gh's default host can
+        // hold a same-named repository with a different person of that name.
+        let host = self.github_host()?;
         let text = self.gh(&[
             "api",
             "graphql",
@@ -5703,6 +5713,8 @@ impl Repo {
             &format!("login={login}"),
             "-f",
             &format!("query={}", assigned_issues_query()),
+            "--hostname",
+            host,
         ])?;
         parse_assigned_issues(&text)
             .ok_or_else(|| spar_err!("unexpected shape for the issues assigned to {login}"))
@@ -5711,6 +5723,7 @@ impl Repo {
     /// Who issue `number` is assigned to now, and when each assignment was
     /// made.
     pub fn issue_assignments(&self, number: i64) -> Result<crate::model::AssignedIssue> {
+        let host = self.github_host()?;
         let text = self.gh(&[
             "api",
             "graphql",
@@ -5722,6 +5735,8 @@ impl Repo {
             &format!("number={number}"),
             "-f",
             &format!("query={}", issue_assignments_query()),
+            "--hostname",
+            host,
         ])?;
         parse_issue_assignments(&text)
             .ok_or_else(|| spar_err!("unexpected shape for the assignments on #{number}"))
@@ -5785,7 +5800,7 @@ impl Repo {
     /// sends the request to gh's default host, so a call naming this repository
     /// that way needs this as `--hostname`. A failure is an error rather than
     /// the default host, which could answer for a different repository.
-    fn github_host(&self) -> Result<&str> {
+    pub(crate) fn github_host(&self) -> Result<&str> {
         if let Some(host) = self.host.get() {
             return Ok(host);
         }
@@ -5810,6 +5825,11 @@ impl Repo {
     /// host, which can be another account.
     pub fn viewer_login_on(&self, host: &str) -> Result<String> {
         self.login_on(Some(host))
+    }
+
+    /// The login `gh` is authenticated as on this checkout's host.
+    pub fn viewer_login_here(&self) -> Result<String> {
+        self.login_on(Some(self.github_host()?))
     }
 
     /// The login `gh` is authenticated as on `host`, or on gh's default host
@@ -7756,11 +7776,12 @@ impl Repo {
 
     /// An issue as the REST API returns it, which is the one read that says
     /// who filed it in the shape a comment has: `user` with its `type`, and
-    /// `author_association`, neither of which `gh issue view` gives.
+    /// `author_association`, neither of which `gh issue view` gives. Read on
+    /// this checkout's host, where `gh issue comment` posts an answer to it.
     pub fn issue_row(&self, number: i64) -> Result<Value> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{number}");
         let text = self
-            .gh(&["api", &path])
+            .gh(&["api", &path, "--hostname", self.github_host()?])
             .map_err(|e| spar_err!("could not read issue #{number}: {}", e.last_line()))?;
         serde_json::from_str(&text)
             .map_err(|e| spar_err!("unexpected shape for issue #{number}: {e}"))

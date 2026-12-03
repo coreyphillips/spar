@@ -259,7 +259,7 @@ pub fn outstanding(
     in_team: &dyn Fn(&str) -> Option<bool>,
 ) -> Result<(usize, u32)> {
     let issue = repo.issue_row(number)?;
-    let thread = repo.try_issue_comments(number)?;
+    let thread = repo.issue_comments(number, repo.github_host()?)?;
     let record = read_record(repo, number);
     let open = open_mentions(&issue, &thread, viewer, in_team, &record, false);
     Ok((open.len(), record.automatic))
@@ -587,9 +587,11 @@ fn inner(
         state.pr = Some(url.clone());
     }
 
-    let viewer = repo.viewer_login()?.to_string();
+    // On the checkout's host, where the answer is posted.
+    let host = repo.github_host()?;
+    let viewer = repo.viewer_login_here()?;
     let in_team = |team: &str| repo.team_has_member(team, &viewer);
-    let thread = repo.try_issue_comments(number)?;
+    let thread = repo.issue_comments(number, host)?;
     let mut record = read_record(repo, number);
     let mentions = open_mentions(&issue, &thread, &viewer, &in_team, &record, mode.again);
 
@@ -749,7 +751,7 @@ fn inner(
                 Err(e) => logdim!("{why}, nothing posted, and could not save it: {e}"),
             }
         } else {
-            match repo.comment_issue(number, text) {
+            match repo.comment_issue_on(number, text, Some(host)) {
                 Ok(()) => {
                     answered = true;
                     log!("#{number}: answered {} question(s)", posted.len());

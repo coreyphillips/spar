@@ -44,7 +44,7 @@ use crate::config::{Config, ListenCfg, OnMention, OwnPr, ReviewOrIgnore, RunOrIg
 use crate::error::Result;
 use crate::model::{AssignedIssue, IssueRun, ItemKind, Login, PrSweepRow, ReviewRequested, Status};
 use crate::proc;
-use crate::repo::{ApiResponse, OpenPr, Repo};
+use crate::repo::{pr_home, ApiResponse, OpenPr, Repo};
 use crate::review_only::{self, RecheckMode, ReviewOpts};
 use crate::spend;
 use crate::{bail, log, logdim, logwarn, spar_err};
@@ -1394,40 +1394,50 @@ fn sweep_rows(
 
 /// `mention` says a mention is pending, which is the only time the comments are
 /// read for one, and `assigned` the same for an assignment on an issue.
+#[allow(clippy::too_many_arguments)]
 fn facts(
     repo: &Repo,
     cfg: &Config,
+    viewer: &str,
     number: i64,
     kind: ItemKind,
     named: bool,
     mention: bool,
     assigned: bool,
 ) -> Result<Facts> {
-    let viewer = repo.viewer_login()?.to_string();
     let below_floor = number < cfg.loop_cfg.min_number;
-    let in_team = |team: &str| repo.team_has_member(team, &viewer);
+    let in_team = |team: &str| repo.team_has_member(team, viewer);
     match kind {
         ItemKind::Pr => {
             let row = repo.sweep_pr(number)?;
             let record = repo.read_review_record(number);
             let posted = record.as_ref().is_some_and(|r| r.posted);
-            let pending = review_pending(&row.review_requests, &viewer, &in_team);
+            let pending = review_pending(&row.review_requests, viewer, &in_team);
             // Only an open request can have been answered, and only by a
             // review somebody saw, so the timeline is read for nothing else.
             let answered = pending
                 && record.as_ref().filter(|r| r.posted).is_some_and(|r| {
                     repo.review_requests_made(number).is_some_and(|made| {
-                        request_answered(&made, &viewer, &in_team, &r.reviewed_at)
+                        request_answered(&made, viewer, &in_team, &r.reviewed_at)
                     })
                 });
             // Read, not believed: the thread may have begun with a mention
             // long before the review on record.
             let mentioned = match record.as_ref().filter(|r| r.posted) {
                 Some(r) if mention => {
-                    let mut rows = repo.try_pr_review_comments(number)?;
-                    rows.extend(repo.try_pr_reviews(number)?);
-                    rows.extend(repo.try_issue_comments(number)?);
-                    crate::comments::mentioned_in(&rows, &viewer, &r.reviewed_at, &in_team)
+                    // From the pull request's own address, as the second look
+                    // reads it: gh's default host can lack the repository.
+                    let home = pr_home(&row.url, number).ok_or_else(|| {
+                        spar_err!(
+                            "could not tell which repository holds PR #{number} from its address \
+                             {:?}",
+                            row.url
+                        )
+                    })?;
+                    let mut rows = repo.review_comments_at(number, &home)?;
+                    rows.extend(repo.reviews_at(number, &home)?);
+                    rows.extend(repo.issue_comments_at(number, &home)?);
+                    crate::comments::mentioned_in(&rows, viewer, &r.reviewed_at, &in_team)
                 }
                 _ => false,
             };
@@ -1438,7 +1448,7 @@ fn facts(
                 author_is_viewer: row
                     .author
                     .as_ref()
-                    .is_some_and(|a| crate::comments::same_login(&a.login, &viewer)),
+                    .is_some_and(|a| crate::comments::same_login(&a.login, viewer)),
                 has_posted_record: posted,
                 recheck_capped: posted
                     && record
@@ -1475,7 +1485,7 @@ fn facts(
                     repo.sweep_pr(pr.number)?
                         .author
                         .as_ref()
-                        .is_some_and(|a| crate::comments::same_login(&a.login, &viewer)),
+                        .is_some_and(|a| crate::comments::same_login(&a.login, viewer)),
                 ),
                 _ => None,
             };
@@ -1488,14 +1498,14 @@ fn facts(
                 None => (false, false),
             };
             let assigned_at = if assigned {
-                repo.issue_assignments(number)?.newest_for(&viewer)
+                repo.issue_assignments(number)?.newest_for(viewer)
             } else {
                 None
             };
             let mentioned = match &linked {
                 Some((_, record)) if mention => crate::comments::mentioned_in(
-                    &repo.try_issue_comments(number)?,
-                    &viewer,
+                    &repo.issue_comments(number, repo.github_host()?)?,
+                    viewer,
                     &record.reviewed_at,
                     &in_team,
                 ),
@@ -1503,7 +1513,7 @@ fn facts(
             };
             let (asks_open, answers_capped) = match &linked {
                 None if mention => {
-                    let (open, automatic) = answer::outstanding(repo, number, &viewer, &in_team)?;
+                    let (open, automatic) = answer::outstanding(repo, number, viewer, &in_team)?;
                     (open > 0, automatic >= cfg.listen.max_answers)
                 }
                 _ => (false, false),
@@ -1670,7 +1680,8 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
     }
     let now = clock::now_secs();
     let lock = Lock::acquire(repo, now)?;
-    let viewer = repo.viewer_login()?.to_string();
+    // On the watched repository's host, which need not be gh's default.
+    let viewer = repo.viewer_login_here()?;
     let name = repo
         .repo_name()
         .unwrap_or_else(|| repo.root().display().to_string());
@@ -1876,7 +1887,9 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
             let named_item = named.contains(&number);
             let mention = p.triggers.contains(&Trigger::Mentioned);
             let assigned = p.kind == ItemKind::Issue && p.triggers.contains(&Trigger::Assigned);
-            let f = match facts(repo, cfg, number, p.kind, named_item, mention, assigned) {
+            let f = match facts(
+                repo, cfg, &viewer, number, p.kind, named_item, mention, assigned,
+            ) {
                 Ok(f) => f,
                 Err(e) => {
                     let w = state.watched(number, p.kind);

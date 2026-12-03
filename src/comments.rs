@@ -316,13 +316,6 @@ impl Repo {
         ))
     }
 
-    /// Every submitted review, unfiltered, and an error when GitHub could not
-    /// be read. The duplicate check before a verdict is posted needs to tell
-    /// "no reviews" from "no answer".
-    pub fn try_pr_reviews(&self, number: i64) -> Result<Vec<Value>> {
-        self.pr_reviews_on(number, None)
-    }
-
     fn pr_reviews_on(&self, number: i64, host: Option<&str>) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
         let args = [&["api", "--paginate", path.as_str()], &on_host(host)[..]].concat();
@@ -340,13 +333,6 @@ impl Repo {
             "--hostname",
             host,
         ])?)
-    }
-
-    /// The same on gh's default host, and an error when GitHub could not be
-    /// read.
-    pub fn try_pr_review_comments(&self, number: i64) -> Result<Vec<Value>> {
-        let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments");
-        crate::repo::try_parse_comment_pages(&self.gh(&["api", "--paginate", &path])?)
     }
 
     /// Reply inside an inline review thread on pull request `pr` on `host`.

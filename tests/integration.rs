@@ -9571,7 +9571,7 @@ case "$*" in
       exit 1
     fi ;;
   "api user --jq .login"|"api user --hostname github.com --jq .login") printf 'viewer\n' ;;
-  "api -i orgs/example/teams/ours/memberships/viewer")
+  "api -i orgs/example/teams/ours/memberships/viewer --hostname github.com")
     printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{{"state":"active","role":"member"}}\n' ;;
   "api -i orgs/"*)
     printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{{"message":"Not Found"}}\n'
@@ -9584,7 +9584,7 @@ case "$*" in
   "pr view {number} --json number,title,headRefOid,"*)
     requests='[]'
     if [ -f "${{SPAR_FAKE_REQUESTS:-/nonexistent}}" ]; then requests=$(cat "$SPAR_FAKE_REQUESTS"); fi
-    printf '{{"number":{number},"title":"PR {number}","headRefOid":"{head}","updatedAt":"2026-10-20T10:00:00Z","author":{{"login":"{author}"}},"isDraft":false,"isCrossRepository":false,"reviewRequests":%s,"assignees":[],"state":"{state}"}}\n' "$requests" ;;
+    printf '{{"number":{number},"title":"PR {number}","headRefOid":"{head}","updatedAt":"2026-10-20T10:00:00Z","author":{{"login":"{author}"}},"isDraft":false,"isCrossRepository":false,"reviewRequests":%s,"assignees":[],"state":"{state}","url":"https://github.com/example/project/pull/{number}"}}\n' "$requests" ;;
   "pr view {number} --json author") printf '%s\n' '{{"author":{{"login":"{author}"}}}}' ;;
   "pr view {number} --json headRefOid") printf '%s\n' '{{"headRefOid":"{head}"}}' ;;
   "pr view {number} "*) printf '%s\n' '{{"number":{number},"url":"https://github.com/example/project/pull/{number}","title":"PR {number}","body":"","headRefName":"feature-{number}","baseRefName":"main","state":"{state}","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
@@ -9599,7 +9599,7 @@ case "$*" in
   "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com")
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     if [ -f "${{SPAR_FAKE_COMMENTS:-/nonexistent}}" ]; then cat "$SPAR_FAKE_COMMENTS"; else printf '[]\n'; fi ;;
-  "api --paginate repos/{{owner}}/{{repo}}/pulls/{number}/comments")
+  "api --paginate repos/example/project/pulls/{number}/comments --hostname github.com")
     if [ "${{SPAR_FAKE_INLINE_PAGE_FAILS:-}}" = 1 ]; then
       printf '%s\n' '[{{"id":1,"body":"private review feedback","user":{{"login":"alice","type":"User"}},"author_association":"OWNER","created_at":"2026-10-20T10:00:00Z"}}]'
       printf 'HTTP 502: Bad Gateway\n' >&2; exit 1
@@ -9632,7 +9632,7 @@ const REFUSING_AGENT: &str = "printf 'called\\n' >> \"$SPAR_FAKE_AGENT_LOG\"; ex
 
 fn sweep_row(number: i64, head: &str, author: &str) -> String {
     format!(
-        r#"{{"number":{number},"title":"PR {number}","headRefOid":"{head}","updatedAt":"2026-10-20T10:00:00Z","author":{{"login":"{author}"}},"isDraft":false,"isCrossRepository":false,"reviewRequests":[],"assignees":[],"state":"OPEN"}}"#
+        r#"{{"number":{number},"title":"PR {number}","headRefOid":"{head}","updatedAt":"2026-10-20T10:00:00Z","author":{{"login":"{author}"}},"isDraft":false,"isCrossRepository":false,"reviewRequests":[],"assignees":[],"state":"OPEN","url":"https://github.com/example/project/pull/{number}"}}"#
     )
 }
 
@@ -10946,6 +10946,75 @@ fn only_a_request_or_a_new_mention_asks_for_a_second_look() {
     assert_eq!(2, l.agent_calls(), "{out}");
 }
 
+/// A fake `gh` for `spar listen 5` on an Enterprise host, with github.com as
+/// gh's default host, signed in there as someone else and with no such
+/// repository, so anything else asked of it is a 404. On the Enterprise host the notifications come in two pages, the
+/// second holding a mention on PR 5 at `head`, and alice asks the viewer to
+/// look again in a top level comment.
+fn enterprise_listen_gh(head: &str) -> String {
+    format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "repo view --json nameWithOwner --jq .nameWithOwner") printf 'example/project\n' ;;
+  "pr view 5 --json number,title,headRefOid,"*) printf '%s\n' '{{"number":5,"title":"PR 5","headRefOid":"{head}","updatedAt":"2026-10-20T10:00:00Z","author":{{"login":"alice"}},"isDraft":false,"isCrossRepository":false,"reviewRequests":[],"assignees":[],"state":"OPEN","url":"https://ghe.example.com/example/project/pull/5"}}' ;;
+  "api repos/{{owner}}/{{repo}}/issues/5 --jq "*"--hostname ghe.example.com") printf 'pr\n' ;;
+  "api user --hostname ghe.example.com --jq .login") printf 'viewer\n' ;;
+  "api -i repos/{{owner}}/{{repo}}/notifications?"*" --hostname ghe.example.com")
+    printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nLink: <https://ghe.example.com/api/v3/repositories/1/notifications?page=2>; rel="next"\r\nContent-Type: application/json\r\n\r\n[]\n' ;;
+  "api -i https://ghe.example.com/api/v3/repositories/1/notifications?page=2 --hostname ghe.example.com")
+    printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+    printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"PR 5","url":"https://ghe.example.com/api/v3/repos/example/project/pulls/5","latest_comment_url":null,"type":"PullRequest"}}}}]' ;;
+  "api --paginate repos/example/project/pulls/5/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/example/project/pulls/5/reviews --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/example/project/issues/5/comments --hostname ghe.example.com")
+    printf '%s\n' '[{{"id":501,"user":{{"login":"alice","type":"User"}},"author_association":"CONTRIBUTOR","body":"@viewer pushed a fix, can you look again?","created_at":"2026-10-20T10:00:00Z"}}]' ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api user --jq .login") printf 'someone-else\n' ;;
+  "api -i "*) printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{{"message":"Not Found"}}\n'; exit 1 ;;
+  "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    )
+}
+
+/// The reproduction from the issue: an Enterprise PR author mentions the
+/// reviewer. The notification poll asked gh's default host and got a 404, and
+/// with that fixed, so did the comments read that decides whether the mention
+/// asks for a second look.
+#[test]
+#[cfg(unix)]
+fn listen_schedules_a_second_look_for_an_enterprise_mention() {
+    let l = Listening::refusing("listenghemention", "");
+    let head = work_head(&l);
+    l.with_gh(&enterprise_listen_gh(&head));
+    write_record(&l.fx, 5, &blocking_record(&head));
+
+    let (ok, out, log) = l.run(&["5", "--once", "--dry-run", "--since", "1d"]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(out.contains("#5: mentioned"), "{out}");
+    assert!(
+        out.contains("#5: would take a second look after a mention, dry run so nothing runs"),
+        "{out}"
+    );
+    assert!(
+        log.contains(
+            "api -i https://ghe.example.com/api/v3/repositories/1/notifications?page=2 --hostname \
+             ghe.example.com"
+        ),
+        "{log}"
+    );
+    for read in ["pulls/5/comments", "pulls/5/reviews", "issues/5/comments"] {
+        let read =
+            format!("api --paginate repos/example/project/{read} --hostname ghe.example.com");
+        assert!(log.contains(&read), "{read}\n{log}");
+    }
+    asked_enterprise_only(&log);
+    assert_eq!(0, l.agent_calls(), "{out}");
+}
+
 /// `spar listen 42` acts on #42 and nothing else. Work a run over the whole
 /// repository left pending in listen.json, and the items it was watching, used
 /// to be dispatched and admitted by a run that named something else.
@@ -11794,7 +11863,7 @@ fn a_mention_whose_inline_comments_fail_on_a_later_page_warns_with_the_error() {
 
     assert!(!ok, "{out}");
     assert!(
-        log.contains("api --paginate repos/{owner}/{repo}/pulls/7/comments"),
+        log.contains("api --paginate repos/example/project/pulls/7/comments --hostname github.com"),
         "{log}"
     );
     assert!(

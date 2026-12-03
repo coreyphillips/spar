@@ -5597,14 +5597,21 @@ impl Repo {
     /// `gh api -i`: the status line and headers with the body, and the exit
     /// code ignored on purpose. A `304 Not Modified`, which is the answer a
     /// conditional poll wants, makes gh exit 1 while printing exactly what is
-    /// needed. Only a spawn failure or a timeout is an error here.
+    /// needed. Only a spawn failure, a timeout, or not knowing this checkout's
+    /// host is an error here.
+    ///
+    /// Sent to this checkout's host, which every caller asks about. gh ignores
+    /// `--hostname` for a full URL, such as a next page's.
     pub fn gh_api_raw(&self, endpoint: &str, headers: &[(&str, &str)]) -> Result<ApiResponse> {
+        let host = self.github_host()?;
         let mut argv = vec!["gh".to_string(), "api".to_string(), "-i".to_string()];
         for (name, value) in headers {
             argv.push("-H".to_string());
             argv.push(format!("{name}: {value}"));
         }
         argv.push(endpoint.to_string());
+        argv.push("--hostname".to_string());
+        argv.push(host.to_string());
         let out = proc::exec(
             &argv,
             &ExecOpts::new()
@@ -5785,7 +5792,7 @@ impl Repo {
     /// sends the request to gh's default host, so a call naming this repository
     /// that way needs this as `--hostname`. A failure is an error rather than
     /// the default host, which could answer for a different repository.
-    fn github_host(&self) -> Result<&str> {
+    pub(crate) fn github_host(&self) -> Result<&str> {
         if let Some(host) = self.host.get() {
             return Ok(host);
         }
@@ -5810,6 +5817,11 @@ impl Repo {
     /// host, which can be another account.
     pub fn viewer_login_on(&self, host: &str) -> Result<String> {
         self.login_on(Some(host))
+    }
+
+    /// The login `gh` is authenticated as on this checkout's host.
+    pub fn viewer_login_here(&self) -> Result<String> {
+        self.login_on(Some(self.github_host()?))
     }
 
     /// The login `gh` is authenticated as on `host`, or on gh's default host

@@ -7847,6 +7847,164 @@ esac
     );
 }
 
+/// The reproduction from #313: a review saved for an Enterprise pull request,
+/// with github.com as gh's default host. There the repository is a 404, or,
+/// with `SPAR_FAKE_MIRROR`, a public mirror whose #43 already carries the
+/// same comment. `SPAR_FAKE_POST_FAILS` has `gh pr comment` fail, and
+/// `SPAR_FAKE_POST_LANDS=0` keeps it off Enterprise when it does.
+#[cfg(unix)]
+const ENTERPRISE_POST_GH: &str = r##"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "api --paginate repos/{owner}/{repo}/issues/43/comments --hostname ghe.example.com")
+    if [ -f "$SPAR_FAKE_COMMENT_LANDED" ]; then
+      printf '%s\n' '[{"body":"review landed\n\n<!-- spar:comment -->","html_url":"https://ghe.example.com/example/project/pull/43#issuecomment-7"}]'
+    else
+      printf '[]\n'
+    fi ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api --paginate repos/{owner}/{repo}/issues/43/comments")
+    if [ "${SPAR_FAKE_MIRROR:-}" = 1 ]; then
+      printf '%s\n' '[{"body":"review landed\n\n<!-- spar:comment -->","html_url":"https://github.com/example/project/pull/43#issuecomment-1"}]'
+    else
+      printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1
+    fi ;;
+  "pr comment 43 --body "*)
+    if [ "${SPAR_FAKE_POST_LANDS:-1}" = 1 ]; then : > "$SPAR_FAKE_COMMENT_LANDED"; fi
+    if [ "${SPAR_FAKE_POST_FAILS:-}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
+    printf 'https://ghe.example.com/example/project/pull/43#issuecomment-7\n' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"##;
+
+/// `spar post 43` on a saved review against `ENTERPRISE_POST_GH`: whether it
+/// succeeded, everything it printed, and the gh calls it made.
+#[cfg(unix)]
+fn post_saved_enterprise_review(tag: &str, env: &[(&str, &str)]) -> (bool, String, Vec<String>) {
+    let fx = repo(tag);
+    let (config, path) = fake_commands(&fx, "{}", ENTERPRISE_POST_GH);
+    Repo::open(&fx.work, &cfg())
+        .unwrap()
+        .save_pending_comment(43, "review landed")
+        .unwrap();
+    let log = fx.dir.join("gh.log");
+    let landed = fx.dir.join("comment-landed");
+    let mut vars = vec![
+        ("PATH", path.as_str()),
+        ("SPAR_FAKE_GH_LOG", log.to_str().unwrap()),
+        ("SPAR_FAKE_COMMENT_LANDED", landed.to_str().unwrap()),
+    ];
+    vars.extend_from_slice(env);
+
+    let (ok, out, err) = spar_with_env(
+        &[
+            "post",
+            "43",
+            "--repo",
+            fx.work.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ],
+        &fx.work,
+        &vars,
+    );
+    let calls = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (ok, format!("{out}\n{err}"), calls)
+}
+
+/// Every read of #43's comments, which must all be on Enterprise.
+#[cfg(unix)]
+fn enterprise_comment_reads(calls: &[String]) -> usize {
+    let reads: Vec<&String> = calls.iter().filter(|c| c.contains("issues/43")).collect();
+    for read in &reads {
+        assert!(
+            read.ends_with("--hostname ghe.example.com"),
+            "{read}\n{calls:#?}"
+        );
+    }
+    reads.len()
+}
+
+#[test]
+#[cfg(unix)]
+fn post_puts_a_saved_enterprise_review_up_after_reading_that_host() {
+    let (ok, out, calls) = post_saved_enterprise_review("postghreview", &[]);
+
+    assert!(ok, "{out}\n{calls:#?}");
+    assert!(
+        out.contains(
+            "posted to PR #43: https://ghe.example.com/example/project/pull/43#issuecomment-7"
+        ),
+        "{out}"
+    );
+    assert_eq!(1, enterprise_comment_reads(&calls), "{calls:#?}");
+    assert_eq!(
+        1,
+        calls
+            .iter()
+            .filter(|c| c.starts_with("pr comment 43 --body"))
+            .count(),
+        "{calls:#?}"
+    );
+}
+
+/// A failed post that did not reach Enterprise is a failure, even with the
+/// same comment on the default host's mirror.
+#[test]
+#[cfg(unix)]
+fn post_does_not_take_a_mirrors_comment_for_a_failed_enterprise_review() {
+    let (ok, out, calls) = post_saved_enterprise_review(
+        "postghreviewfails",
+        &[
+            ("SPAR_FAKE_MIRROR", "1"),
+            ("SPAR_FAKE_POST_FAILS", "1"),
+            ("SPAR_FAKE_POST_LANDS", "0"),
+        ],
+    );
+
+    assert!(!ok, "{out}\n{calls:#?}");
+    assert!(out.contains("could not post to PR #43"), "{out}");
+    assert!(out.contains("HTTP 502: Bad Gateway"), "{out}");
+    assert!(!out.contains("could not be verified"), "{out}");
+    assert!(!out.contains("https://github.com/"), "{out}");
+    assert!(
+        out.contains("writes: 1 attempted, 0 succeeded, 1 failed"),
+        "{out}"
+    );
+    assert_eq!(
+        2,
+        enterprise_comment_reads(&calls),
+        "the duplicate check, then the read back:\n{calls:#?}"
+    );
+}
+
+/// A failed post the read back finds on Enterprise went up, and links there.
+#[test]
+#[cfg(unix)]
+fn post_counts_a_failed_enterprise_review_found_on_that_host() {
+    let (ok, out, calls) = post_saved_enterprise_review(
+        "postghreviewlands",
+        &[("SPAR_FAKE_MIRROR", "1"), ("SPAR_FAKE_POST_FAILS", "1")],
+    );
+
+    assert!(ok, "{out}\n{calls:#?}");
+    assert!(
+        out.contains(
+            "posted to PR #43: https://ghe.example.com/example/project/pull/43#issuecomment-7"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("writes: 1 attempted, 1 succeeded, 0 failed"),
+        "{out}"
+    );
+    assert_eq!(2, enterprise_comment_reads(&calls), "{calls:#?}");
+}
+
 /// The reviews API call that submits `event` on `commit`, as the fake gh logs
 /// it, up to where the body begins. The commit is the point: a review that
 /// names none is attached to whatever the head is when it arrives.

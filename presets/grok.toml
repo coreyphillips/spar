@@ -15,21 +15,28 @@
 # Sign in once with `grok login`, using `--device-auth` on a machine with no
 # browser, or set XAI_API_KEY.
 #
-# Models come from your plan, as they did under Cursor: Grok's own, and
-# Anthropic, Google, OpenAI and open models depending on what the plan covers.
-# `grok models` is the source of truth. No IDs are listed below, because none
-# could be checked against a running CLI when this preset was written, and a
-# wrong one written into a fresh config is worse than none.
+# Models come from your plan, and `grok models` is the source of truth. On an
+# X Subscription, Grok 4.7, Grok 4.6, Grok 4.5 and Composer 2.5 draw on the
+# plan's weekly pool, which Grok Build shares with everything else on the
+# subscription. Claude, GPT and Gemini are listed too, but from Premium up
+# they are billed at API list price from the first request, and on Plus they
+# are not available at all. The hints below are the included ones, Grok's own
+# first: a family neither claude nor codex runs is the point of a backup.
 #
-# Effort is a flag here, not the suffix on the model name it was under Cursor.
-# A model accepts only the levels its own menu offers, so the hints below are
-# the canonical set rather than a promise for every model.
+# Effort is a flag here, not the suffix on the model name it was under Cursor,
+# and each model takes its own set. Checked against grok 2.0.9: grok-4.7 and
+# grok-4.6 take low, medium, high and xhigh; grok-4.5 stops at high. Composer
+# 2.5 takes none, and any `--effort` fails the call. It works only where no
+# effort reaches it: none in its own block and no shared [loop.effort_schedule],
+# since an agent's own schedule can override a shared key but not unset it. A
+# fallback is no exception: it reads the shared schedule the same way.
 #
-# No structured output flag in the 2.x docs, so spar asks for JSON in the
-# prompt and parses it back, as it does for cursor. The open source Grok CLI
-# this grew from has `--json-schema`. If `grok --help` lists it, add
-# ["--json-schema", "{schema}"] to an override of this file: that is the
-# change that would make this a primary rather than a backup.
+# No native structured output, so spar asks for JSON in the prompt and parses
+# it back, as it does for cursor. `grok --help` lists `--json-schema`, but
+# under a subscription sign in every call with it fails: "outputSchema
+# (--json-schema) does not apply to Cursor-managed inference". It works only
+# with XAI_API_KEY, which bills the xAI API instead of the plan. With a key,
+# ["--json-schema", "{schema}"] in an override of this file is the upgrade.
 command = [
   "grok",
   # Headless runs otherwise check for updates in the background, and a CLI
@@ -60,5 +67,6 @@ search_paths = [
 ]
 
 # Hints for `spar init`. Never validated against, only written as comments.
-efforts = ["high", "low", "medium", "xhigh", "max"]
-options_note = "Run 'grok models' for the models your plan covers: Grok's own, and others depending on the plan. Prefer a family neither agent already runs. Effort is a flag here, not a suffix on the model name, and a model accepts only the levels its own menu lists."
+models = ["grok-4.7", "grok-4.6", "grok-4.5", "composer-2.5"]
+efforts = ["high", "low", "medium", "xhigh"]
+options_note = "These four draw on an X Subscription's weekly pool; Claude, GPT and Gemini bill at API list price. Run 'grok models' for the full list. Effort is a flag here: grok-4.7 and grok-4.6 take up to xhigh, grok-4.5 up to high, and composer-2.5 takes none, so set no effort for it."

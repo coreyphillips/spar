@@ -1753,6 +1753,9 @@ fn viewer_review<'a>(
     })
 }
 
+/// When the read back fails too, the error gives gh's reason for each call and
+/// leaves out what they printed: a reviews read that fails on a later page
+/// leaves the earlier pages, somebody's reviews, on stdout.
 fn reconcile_review_post(
     number: i64,
     bodies: &[&str],
@@ -1768,8 +1771,8 @@ fn reconcile_review_post(
         },
         Err(read_error) => Err(crate::error::SparError::uncertain_write(format!(
             "could not submit a review on #{number}. {} The result could not be verified: {}",
-            post_error.last_line(),
-            read_error.last_line()
+            post_error.reason(),
+            read_error.reason()
         ))),
     }
 }
@@ -1910,6 +1913,8 @@ fn review_url(response: &str) -> Option<String> {
     html_url(&serde_json::from_str(response).ok()?)
 }
 
+/// When the read back fails too, the error gives gh's reason for each call and
+/// leaves out the comments a read printed before it failed.
 fn reconcile_comment_post(
     number: i64,
     body: &str,
@@ -1923,8 +1928,8 @@ fn reconcile_comment_post(
         },
         Err(read_error) => Err(crate::error::SparError::uncertain_write(format!(
             "could not comment on #{number}. {} The result could not be verified: {}",
-            post_error.last_line(),
-            read_error.last_line()
+            post_error.reason(),
+            read_error.reason()
         ))),
     }
 }
@@ -12786,6 +12791,48 @@ mod tests {
         assert!(!error.worth_retrying());
     }
 
+    /// A comments read that fails on a later page leaves the earlier pages on
+    /// stdout, after gh's error.
+    #[test]
+    fn an_unverifiable_comment_says_why_and_not_what_the_read_printed() {
+        let error = reconcile_comment_post(
+            34,
+            "the summary",
+            crate::error::SparError::new(
+                "command failed (1): gh pr comment 34 --body x\n--- stderr ---\nHTTP 503: \
+                 Service Unavailable",
+            ),
+            Err(crate::error::SparError::new(
+                "command failed (1): gh api --paginate x\n--- stderr ---\nHTTP 502: Bad \
+                 Gateway\n--- stdout ---\n[{\"body\":\"private review feedback\"}]",
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(
+            "could not comment on #34. HTTP 503: Service Unavailable The result could not be \
+             verified: HTTP 502: Bad Gateway",
+            error.to_string()
+        );
+        assert_eq!(crate::error::ErrorKind::UncertainWrite, error.kind());
+
+        let silent = reconcile_comment_post(
+            34,
+            "the summary",
+            crate::error::SparError::new("connection lost"),
+            Err(crate::error::SparError::new(
+                "command failed (1): gh api --paginate x\n--- stdout ---\n[{\"body\":\"private\"}]",
+            )),
+        )
+        .unwrap_err();
+        assert!(
+            silent
+                .to_string()
+                .ends_with("could not be verified: command failed (1): gh api --paginate x"),
+            "{silent}"
+        );
+        assert!(!silent.to_string().contains("private"), "{silent}");
+    }
+
     #[test]
     fn an_ambiguous_issue_edit_is_success_when_the_wanted_body_exists() {
         let result = reconcile_issue_edit(
@@ -14593,6 +14640,28 @@ mod review_record_tests {
             reconcile_review_post(5, &["the body"], "me", "aaa", error, unreadable).unwrap_err();
         assert_eq!(crate::error::ErrorKind::UncertainWrite, err.kind());
         assert!(err.to_string().contains("could not be verified"), "{err}");
+    }
+
+    /// `gh api` prints the response to a failed post on stdout, and a reviews
+    /// read that fails on a later page leaves the earlier pages there.
+    #[test]
+    fn an_unverifiable_review_says_why_and_not_what_either_call_printed() {
+        let posted = crate::error::SparError::call_failed(
+            "command failed (1): gh api -X POST x\n--- stderr ---\ngh: Service Unavailable \
+             (HTTP 503)\n--- stdout ---\n{\"message\":\"Service Unavailable\"}",
+        );
+        let read = crate::error::SparError::new(
+            "command failed (1): gh api --paginate x\n--- stderr ---\nHTTP 502: Bad \
+             Gateway\n--- stdout ---\n[{\"body\":\"private review body\"}]",
+        );
+        let err =
+            reconcile_review_post(5, &["the body"], "me", "aaa", posted, Err(read)).unwrap_err();
+        assert_eq!(
+            "could not submit a review on #5. gh: Service Unavailable (HTTP 503) The result \
+             could not be verified: HTTP 502: Bad Gateway",
+            err.to_string()
+        );
+        assert_eq!(crate::error::ErrorKind::UncertainWrite, err.kind());
     }
 
     #[test]

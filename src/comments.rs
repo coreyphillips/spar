@@ -922,7 +922,8 @@ fn submitted_with_a_body(reviews: Vec<Value>) -> Vec<Value> {
 /// Every read here is an error when it fails, never an empty answer. Nothing
 /// said is how a second look decides there is nothing new, so a comments read
 /// that failed would settle a reply as never made, after its notification was
-/// already read past.
+/// already read past. The error says gh's reason and leaves out the pages a
+/// read printed before it failed, which are somebody's comments.
 ///
 /// Who the viewer is, and every read, comes from the repository and host in
 /// `pr`'s address. gh's default host can hold a different pull request with
@@ -939,10 +940,17 @@ pub fn said_since(repo: &Repo, pr: &PrView, since: &str) -> Result<Vec<Said>> {
     let viewer = repo.viewer_login_on(home.host)?;
     let threads = match repo.review_threads_at(number, &home) {
         Ok(threads) => threads,
-        Err(_) => threads_from_rest(&repo.review_comments_at(number, &home)?),
+        Err(_) => threads_from_rest(
+            &repo
+                .review_comments_at(number, &home)
+                .map_err(|e| unread(&e, "the review threads or the inline comments", number))?,
+        ),
     };
     let mut out = said_in_threads(&threads, &viewer, since);
-    for review in submitted_with_a_body(repo.reviews_at(number, &home)?) {
+    let reviews = repo
+        .reviews_at(number, &home)
+        .map_err(|e| unread(&e, "the reviews", number))?;
+    for review in submitted_with_a_body(reviews) {
         if let Some((_, p)) = loose_comment(&review, "review", CommentKind::ReviewSummary, &viewer)
         {
             if later_than(&p.at, since) {
@@ -950,7 +958,10 @@ pub fn said_since(repo: &Repo, pr: &PrView, since: &str) -> Result<Vec<Said>> {
             }
         }
     }
-    for comment in repo.issue_comments_at(number, &home)? {
+    let top = repo
+        .issue_comments_at(number, &home)
+        .map_err(|e| unread(&e, "the comments", number))?;
+    for comment in top {
         // Another spar's comment is a review, not a response to this one.
         let body = comment.get("body").and_then(Value::as_str).unwrap_or("");
         if crate::repo::is_spar_comment(body) {

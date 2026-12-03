@@ -9528,7 +9528,8 @@ fn merged_refuses_the_flags_that_shape_a_posted_review() {
 /// Switches for the ways GitHub fails or surprises: `$SPAR_FAKE_NOTIFY_PAGE2`
 /// is a second page of notifications, and `SPAR_FAKE_PAGE2_FAILS=1` makes it
 /// a 500; `SPAR_FAKE_REVIEW_FAILS=1` refuses a submitted review;
-/// `SPAR_FAKE_COMMENTS_FAIL=1` fails the read of the pull request's comments;
+/// `SPAR_FAKE_COMMENTS_FAIL=1` fails the read of the pull request's comments,
+/// and `SPAR_FAKE_COMMENTS_PAGE_FAILS=1` fails it after a page;
 /// `SPAR_FAKE_INLINE_PAGE_FAILS=1` fails its inline comments after a page;
 /// `$SPAR_FAKE_COMMENTS` is the comments on the pull request and on issue 42,
 /// none when it is missing;
@@ -9598,6 +9599,10 @@ case "$*" in
   "api repos/{{owner}}/{{repo}}/compare/"*) printf '3\n' ;;
   "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com")
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
+    if [ "${{SPAR_FAKE_COMMENTS_PAGE_FAILS:-}}" = 1 ]; then
+      printf '%s\n' '[{{"id":1,"body":"private review feedback","user":{{"login":"alice","type":"User"}},"author_association":"OWNER","created_at":"2026-10-20T10:00:00Z"}}]'
+      printf 'HTTP 502: Bad Gateway\n' >&2; exit 1
+    fi
     if [ -f "${{SPAR_FAKE_COMMENTS:-/nonexistent}}" ]; then cat "$SPAR_FAKE_COMMENTS"; else printf '[]\n'; fi ;;
   "api --paginate repos/example/project/pulls/{number}/comments --hostname github.com")
     if [ "${{SPAR_FAKE_INLINE_PAGE_FAILS:-}}" = 1 ]; then
@@ -11890,6 +11895,38 @@ fn a_second_look_whose_comments_cannot_be_read_is_kept_for_another_try() {
         "{out}"
     );
     assert!(!out.contains("nothing changed since the review"), "{out}");
+    let state = l.state();
+    assert!(state["pending"]["7"].is_object(), "{state}");
+    assert_eq!(1, state["items"]["7"]["failures"], "{state}");
+    assert_eq!(0, l.agent_calls(), "{out}");
+}
+
+/// A second look whose comments read fails on a later page says gh's error.
+/// The earlier pages are left on stdout, and the failure used to print them.
+#[test]
+#[cfg(unix)]
+fn a_second_look_whose_comments_fail_on_a_later_page_says_the_error_and_not_the_page() {
+    let l = Listening::refusing("listenreplypage", &listen_gh(7, "aaa", "alice", "OPEN"));
+    write_record(&l.fx, 7, &blocking_record("aaa"));
+    l.with_prs(&[sweep_row(7, "aaa", "alice")]);
+    l.asked_again();
+
+    let (ok, out, log) = l.run_with(&["--once"], &[("SPAR_FAKE_COMMENTS_PAGE_FAILS", "1")]);
+
+    assert!(!ok, "{out}");
+    assert!(
+        log.contains(
+            "api --paginate repos/example/project/issues/7/comments --hostname github.com"
+        ),
+        "{log}"
+    );
+    assert!(
+        out.contains(
+            "PR #7 recheck failed: could not read the comments on #7: HTTP 502: Bad Gateway"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("private review feedback"), "{out}");
     let state = l.state();
     assert!(state["pending"]["7"].is_object(), "{state}");
     assert_eq!(1, state["items"]["7"]["failures"], "{state}");

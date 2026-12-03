@@ -15,7 +15,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::config::{CheckCommand, Config, Drafts, Followups, StateStore};
-use crate::error::Result;
+use crate::error::{ErrorKind, Result, SparError};
 use crate::model::{
     Contested, ContestedItem, Followup, InlineComment, Issue, IssueRef, ItemKind, LiveHead,
     MergeFacts, MergedReviewRecord, PersistedState, PrRef, PrRow, PrSweepRow, PrView,
@@ -1107,6 +1107,9 @@ fn push_error(
     branch: &str,
     e: &crate::error::SparError,
 ) -> crate::error::SparError {
+    if e.kind() == ErrorKind::PushDestination {
+        return e.clone();
+    }
     let message = e.to_string();
     if let Some(denied) = push_denial(&message) {
         return spar_err!("could not push to {}. {denied}", target.describe(branch));
@@ -2005,22 +2008,25 @@ fn reconcile_failed_split_push(
     remote: Result<String>,
 ) -> std::result::Result<(), SplitPushError> {
     let remote_ref = format!("refs/heads/{branch}");
+    let reason = if push_error.kind() == ErrorKind::PushDestination {
+        push_error.message()
+    } else {
+        push_error.last_line()
+    };
     match (local, remote) {
         (Ok(local), Ok(remote)) => match remote_head_oid(&remote, &remote_ref) {
             Ok(Some(oid)) if oid == local.trim() => Ok(()),
             Ok(_) => Err(SplitPushError::new(
                 format!(
-                    "could not create origin/{branch}. {} The remote branch is absent or points \
-                     somewhere else. Nothing was overwritten.",
-                    push_error.last_line()
+                    "could not create origin/{branch}. {reason} The remote branch is absent or \
+                     points somewhere else. Nothing was overwritten."
                 ),
                 false,
             )),
             Err(check) => Err(SplitPushError::new(
                 format!(
-                    "could not confirm whether origin/{branch} was created. {} The remote result \
-                     could not be verified: {}",
-                    push_error.last_line(),
+                    "could not confirm whether origin/{branch} was created. {reason} The remote \
+                     result could not be verified: {}",
                     check.last_line()
                 ),
                 true,
@@ -2041,9 +2047,8 @@ fn reconcile_failed_split_push(
             };
             Err(SplitPushError::new(
                 format!(
-                    "could not confirm whether origin/{branch} was created. {} The result could \
-                     not be verified because {check}",
-                    push_error.last_line()
+                    "could not confirm whether origin/{branch} was created. {reason} The result \
+                     could not be verified because {check}"
                 ),
                 true,
             ))
@@ -2475,6 +2480,8 @@ impl Repo {
             })?;
 
         self.replaceable_origin_tip(&branch, base)?;
+        // `publish_new_branch` refuses the same, after the agent's work.
+        self.refuse_several_push_urls(&self.root, &PushTarget::Origin)?;
 
         // The same question of the fork a refused push would go to, asked here
         // rather than after an agent has spent its call implementing.
@@ -5171,41 +5178,27 @@ impl Repo {
         let origin = PushTarget::Origin;
         // An empty lease makes the push a create, refused if the branch has
         // appeared since.
-        let lease = format!(
-            "--force-with-lease=refs/heads/{branch}:{}",
-            replaced.as_deref().unwrap_or("")
-        );
-        let refspec = format!("HEAD:refs/heads/{branch}");
-        // Not `git_push`: a retry comes tens of seconds after the check, long
-        // enough for a pull request to open, so each wait ends by asking again.
+        let expected = Some(replaced.as_deref().unwrap_or(""));
         let mut reopened = None;
-        let pushed = retry_transient_push(
-            &origin.describe(branch),
-            || {
-                self.git_at(Some(cwd), &["push", &lease, "origin", &refspec])
-                    .map(|_| ())
-            },
-            || self.remote_branch_is_head(cwd, "origin", branch),
-            &PUSH_RETRY_WAITS,
-            |wait| {
-                if proc::sleep_unless_interrupted(wait) {
-                    return true;
-                }
-                let Some(tip) = &replaced else {
-                    return false;
-                };
-                reopened = self
-                    .commit_count_checked(&self.root, tip, base)
-                    .and_then(|ahead| self.refuse_open_pr(branch, base, ahead))
-                    .err();
-                reopened.is_some()
-            },
-        );
+        let pushed = self.git_push(cwd, &origin, branch, expected, |wait| {
+            if proc::sleep_unless_interrupted(wait) {
+                return true;
+            }
+            let Some(tip) = &replaced else {
+                return false;
+            };
+            reopened = self
+                .commit_count_checked(&self.root, tip, base)
+                .and_then(|ahead| self.refuse_open_pr(branch, base, ahead))
+                .err();
+            reopened.is_some()
+        });
         if let Some(refusal) = reopened {
             return self.record_write(Err(refusal));
         }
         let refused = match pushed {
             Ok(()) => return self.record_write(Ok(origin)),
+            Err(e) if e.kind() == ErrorKind::PushDestination => return Err(e),
             Err(e) if self.fork_when_denied && push_denial(&e.to_string()).is_some() => e,
             Err(e) => {
                 let err = push_error(&origin, branch, &e);
@@ -5342,30 +5335,14 @@ impl Repo {
             (None, PushTarget::Fork(_)) => format!("--force-with-lease=refs/heads/{branch}:"),
             (None, PushTarget::Origin) => "--force-with-lease".to_string(),
         };
-        self.push_retrying(
-            cwd,
-            target.remote(),
-            branch,
-            &target.describe(branch),
-            &["push", &lease, target.remote(), &refspec],
-            sleep,
-        )
-    }
-
-    /// `git push` with `args`, tried again when the remote fails on its own
-    /// side. See `retry_transient_push`.
-    fn push_retrying(
-        &self,
-        cwd: &Path,
-        remote: &str,
-        branch: &str,
-        label: &str,
-        args: &[&str],
-        sleep: impl FnMut(std::time::Duration) -> bool,
-    ) -> Result<()> {
+        let remote = target.remote();
         retry_transient_push(
-            label,
-            || self.git_at(Some(cwd), args).map(|_| ()),
+            &target.describe(branch),
+            || {
+                self.refuse_several_push_urls(cwd, target)?;
+                self.git_at(Some(cwd), &["push", &lease, remote, &refspec])
+                    .map(|_| ())
+            },
             || self.remote_branch_is_head(cwd, remote, branch),
             &PUSH_RETRY_WAITS,
             sleep,
@@ -5449,6 +5426,38 @@ impl Repo {
         self.git_try(&["remote", "get-url", "--push", "origin"])
     }
 
+    /// Refuse a push to `target` that git would send to more than one place.
+    ///
+    /// git sends a push to origin to every push URL it has, or to every URL
+    /// when it has no push URL. spar checks and reports one destination, so a
+    /// second URL would take commits the run never mentions, even when the
+    /// first one refuses them. A fork is pushed to by a single URL.
+    ///
+    /// The first line is the reason, short enough for a reply on GitHub. The
+    /// URLs are not named because one can carry a token.
+    pub fn refuse_several_push_urls(&self, cwd: &Path, target: &PushTarget) -> Result<()> {
+        if !matches!(target, PushTarget::Origin) {
+            return Ok(());
+        }
+        let listed = self
+            .git_at(Some(cwd), &["remote", "get-url", "--push", "--all", "origin"])
+            .map_err(|e| {
+                SparError::push_destination(format!(
+                    "could not read where a push to origin goes\nNothing was pushed on this attempt. {}",
+                    e.last_line()
+                ))
+            })?;
+        let count = listed.lines().filter(|url| !url.trim().is_empty()).count();
+        if count > 1 {
+            return Err(SparError::push_destination(format!(
+                "origin has {count} push URLs and git pushes to every one of them\nNothing was \
+                 pushed on this attempt. Leave origin the one for this repository and run spar \
+                 again. `git remote get-url --push --all origin` lists them."
+            )));
+        }
+        Ok(())
+    }
+
     /// Where spar can push a pull request's branch: origin for a branch in
     /// this repository, the fork for one on the authenticated user's own fork,
     /// such as one spar opened after origin refused it, and nowhere for
@@ -5509,26 +5518,23 @@ impl Repo {
     /// but another writer can still take it before the push. An empty expected
     /// value in the lease makes this an atomic create: it creates an absent ref,
     /// accepts an identical ref as a no-op, and never moves an existing ref.
-    /// The shared `push` method cannot be used because its lease permits
-    /// updating a ref fetched earlier.
     pub fn push_split_branch(
         &self,
         cwd: &Path,
         branch: &str,
     ) -> std::result::Result<(), SplitPushError> {
         let remote_ref = format!("refs/heads/{branch}");
-        let lease = format!("--force-with-lease={remote_ref}:");
-        let refspec = format!("HEAD:{remote_ref}");
-        let pushed = self.push_retrying(
-            cwd,
-            "origin",
-            branch,
-            &format!("origin/{branch}"),
-            &["push", &lease, "origin", &refspec],
-            proc::sleep_unless_interrupted,
-        );
+        let mut waited = false;
+        let pushed = self.git_push(cwd, &PushTarget::Origin, branch, Some(""), |wait| {
+            waited = true;
+            proc::sleep_unless_interrupted(wait)
+        });
         let result = match pushed {
             Ok(()) => Ok(()),
+            // Only an earlier attempt can have a remote result to confirm.
+            Err(e) if e.kind() == ErrorKind::PushDestination && !waited => {
+                return Err(SplitPushError::new(e.to_string(), false));
+            }
             Err(push_error) => {
                 let local = self.git_at(Some(cwd), &["rev-parse", "HEAD"]);
                 let remote = self.git(&["ls-remote", "--heads", "origin", &remote_ref]);
@@ -13314,6 +13320,174 @@ mod tests {
         assert_eq!(
             second.trim(),
             test_git(&fork, &["rev-parse", "issue-7"]).trim()
+        );
+    }
+
+    /// Only the linked worktree's branch sees both push URLs.
+    #[cfg(unix)]
+    fn two_push_url_fixture(tag: &str) -> (ReviewFixture, Repo, PathBuf, PathBuf, PathBuf, String) {
+        let (fixture, repo, work, origin, fork) = denied_fixture(tag, true);
+        let seed = test_git(&work, &["rev-parse", "main"]).trim().to_string();
+        test_git(
+            &work,
+            &[
+                "push",
+                "-q",
+                fork.to_str().unwrap(),
+                "main:refs/heads/issue-7",
+            ],
+        );
+        let linked = fixture.root.join("linked");
+        test_git(
+            &work,
+            &["worktree", "add", "-b", "pr-7", linked.to_str().unwrap()],
+        );
+        let config = fixture.root.join("push-urls");
+        let config_path = config.to_str().unwrap();
+        for url in [&origin, &fork] {
+            test_git(
+                &work,
+                &[
+                    "config",
+                    "--file",
+                    config_path,
+                    "--add",
+                    "remote.origin.pushurl",
+                    url.to_str().unwrap(),
+                ],
+            );
+        }
+        test_git(
+            &work,
+            &["config", "includeIf.onbranch:pr-7.path", config_path],
+        );
+        (fixture, repo, linked, origin, fork, seed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_push_to_an_origin_with_two_push_urls_reaches_neither() {
+        let (_fixture, repo, work, origin, fork, seed) = two_push_url_fixture("two-urls");
+        // A pull request's branch on both, which origin's hook refuses to
+        // move the way a protected branch does.
+        test_git(&origin, &["update-ref", "refs/heads/issue-7", &seed]);
+
+        let err = repo
+            .push_to(&work, &PushTarget::Origin, "issue-7", Some(&seed))
+            .unwrap_err();
+
+        assert_eq!(seed, test_git(&fork, &["rev-parse", "issue-7"]).trim());
+        assert_eq!(seed, test_git(&origin, &["rev-parse", "issue-7"]).trim());
+        assert_eq!(
+            "origin has 2 push URLs and git pushes to every one of them",
+            err.first_line()
+        );
+        assert!(err.to_string().contains("Nothing was pushed"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_and_split_branches_are_not_published_to_an_origin_with_two_push_urls() {
+        let (_fixture, repo, work, _origin, fork, _seed) = two_push_url_fixture("two-urls-new");
+        test_git(&fork, &["branch", "-D", "issue-7"]);
+
+        let err = repo
+            .publish_new_branch(&work, "issue-7", "main")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.starts_with("origin has 2 push URLs"), "{err}");
+        assert!(test_git(&fork, &["branch", "--list", "issue-7"])
+            .trim()
+            .is_empty());
+        let err = repo.push_split_branch(&work, "split-7-1").unwrap_err();
+        assert!(
+            err.to_string().starts_with("origin has 2 push URLs"),
+            "{err}"
+        );
+        assert!(!err.retain_worktree());
+        assert!(test_git(&fork, &["branch", "--list", "split-7-1"])
+            .trim()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_push_retry_refuses_a_second_url_added_during_the_wait() {
+        let (_fixture, repo, work, origin, fork) = denied_fixture("retry-urls", true);
+        test_git(
+            &work,
+            &[
+                "config",
+                "remote.origin.receivepack",
+                "echo 'error: RPC failed; HTTP 502' >&2; exit 1 #",
+            ],
+        );
+        test_git(
+            &work,
+            &["config", "remote.origin.pushurl", origin.to_str().unwrap()],
+        );
+        let mut waits = Vec::new();
+
+        let err = repo
+            .git_push(&work, &PushTarget::Origin, "issue-7", Some(""), |wait| {
+                waits.push(wait);
+                test_git(&work, &["config", "--unset", "remote.origin.receivepack"]);
+                test_git(
+                    &work,
+                    &[
+                        "config",
+                        "--add",
+                        "remote.origin.pushurl",
+                        fork.to_str().unwrap(),
+                    ],
+                );
+                false
+            })
+            .unwrap_err();
+
+        assert_eq!(&PUSH_RETRY_WAITS[..1], waits);
+        assert_eq!(ErrorKind::PushDestination, err.kind());
+        assert!(
+            err.first_line().starts_with("origin has 2 push URLs"),
+            "{err}"
+        );
+        assert!(test_git(&fork, &["branch", "--list", "issue-7"])
+            .trim()
+            .is_empty());
+    }
+
+    /// git falls back to the URL when a remote has no push URL, and to every
+    /// URL when it has several.
+    #[cfg(unix)]
+    #[test]
+    fn an_origin_with_one_push_url_is_pushed_to_and_two_urls_are_refused() {
+        let (_fixture, repo, work, _origin, fork) = denied_fixture("one-url", true);
+        let fork_url = fork.to_str().unwrap();
+        test_git(&work, &["remote", "set-url", "--push", "origin", fork_url]);
+
+        repo.push_to(&work, &PushTarget::Origin, "issue-7", None)
+            .unwrap();
+        assert_eq!(
+            test_git(&work, &["rev-parse", "HEAD"]).trim(),
+            test_git(&fork, &["rev-parse", "issue-7"]).trim()
+        );
+
+        test_git(&work, &["config", "--unset-all", "remote.origin.pushurl"]);
+        test_git(&work, &["remote", "set-url", "--add", "origin", fork_url]);
+        let err = repo
+            .refuse_several_push_urls(&work, &PushTarget::Origin)
+            .unwrap_err();
+        assert!(
+            err.first_line().starts_with("origin has 2 push URLs"),
+            "{err}"
+        );
+        let fork_target = PushTarget::Fork(repo.fork.get().unwrap().clone());
+        repo.refuse_several_push_urls(&work, &fork_target).unwrap();
+        let err = repo.refuse_issue_branch_rebuild(7, "main").unwrap_err();
+        assert!(
+            err.first_line().starts_with("origin has 2 push URLs"),
+            "{err}"
         );
     }
 

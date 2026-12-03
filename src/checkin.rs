@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::agent::{self, Agent};
 use crate::comments::{self, Gathered, Pending};
 use crate::config::{Access, Call, Config, PrComments, Trust};
-use crate::error::Result;
+use crate::error::{ErrorKind, Result};
 use crate::model::{
     Answered, Ask, CheckDoc, CheckinDoc, CommentCheck, CommentVerdict, Dispute, FixReport,
     IssueRun, PrView, Status,
@@ -1350,7 +1350,12 @@ fn implement(
         }
         Err(e) => {
             logwarn!("#{number}: could not push, so nothing is being claimed as fixed.\n{e}");
-            downgrade(items, "the push was refused");
+            let why = if e.kind() == ErrorKind::PushDestination {
+                e.first_line()
+            } else {
+                "the push was refused"
+            };
+            downgrade(items, why);
             Ok(FixPublication::Unpublished(format!(
                 "the local fix commit was kept at {} because the push was refused: {e}",
                 work_dir.display()

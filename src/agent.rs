@@ -807,6 +807,7 @@ impl Agent {
             ErrorKind::TimedOut => false,
             ErrorKind::UncertainWrite => false,
             ErrorKind::Interrupted => false,
+            ErrorKind::PushDestination => false,
             ErrorKind::CallFailed => self.fallback().is_none(),
             ErrorKind::Other => true,
         }

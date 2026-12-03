@@ -1769,11 +1769,23 @@ fn reconcile_review_post(
             Some(review) => Ok(html_url(review)),
             None => Err(post_error),
         },
-        Err(read_error) => Err(crate::error::SparError::uncertain_write(format!(
-            "could not submit a review on #{number}. {} The result could not be verified: {}",
-            post_error.reason(),
-            read_error.reason()
-        ))),
+        Err(read_error) => {
+            let post_reason = post_error.reason();
+            // The command line can include the review body.
+            let post_reason = if post_reason == post_error.first_line()
+                && post_reason.starts_with("command failed (")
+            {
+                post_reason
+                    .split_once(": ")
+                    .map_or(post_reason, |(status, _)| status)
+            } else {
+                post_reason
+            };
+            Err(crate::error::SparError::uncertain_write(format!(
+                "could not submit a review on #{number}. {post_reason} The result could not be verified: {}",
+                read_error.reason()
+            )))
+        }
     }
 }
 
@@ -14671,6 +14683,20 @@ mod review_record_tests {
             err.to_string()
         );
         assert_eq!(crate::error::ErrorKind::UncertainWrite, err.kind());
+
+        let posted = crate::error::SparError::call_failed(
+            "command failed (1): gh api -X POST x -f body=private review text\n--- stdout ---\n\
+             {\"message\":\"Server Error\"}",
+        );
+        let read = crate::error::SparError::new("reviews unavailable");
+        let err =
+            reconcile_review_post(5, &["private review text"], "me", "aaa", posted, Err(read))
+                .unwrap_err();
+        assert_eq!(
+            "could not submit a review on #5. command failed (1) The result could not be verified: \
+             reviews unavailable",
+            err.to_string()
+        );
     }
 
     #[test]

@@ -105,6 +105,22 @@ impl SparError {
         self.message.lines().next_back().unwrap_or(&self.message)
     }
 
+    /// The line that says why a command failed: the last line on its stderr,
+    /// or the exit status when stderr was empty. Any other error's last line.
+    ///
+    /// Not `last_line` for anything that may have printed a response:
+    /// `proc::failure_message` puts stdout after stderr, and a paginated gh
+    /// read that fails on a later page leaves the earlier pages on stdout.
+    /// Their last line is somebody's comment, not gh's error.
+    pub fn reason(&self) -> &str {
+        let before_stdout = self
+            .message
+            .split("\n--- stdout ---")
+            .next()
+            .unwrap_or_default();
+        before_stdout.lines().next_back().unwrap_or(before_stdout)
+    }
+
     /// The first line, for one-line status output.
     pub fn first_line(&self) -> &str {
         self.message.lines().next().unwrap_or(&self.message)
@@ -149,4 +165,32 @@ macro_rules! spar_err {
 #[macro_export]
 macro_rules! bail {
     ($($arg:tt)*) => { return Err($crate::spar_err!($($arg)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reason_is_the_last_line_on_stderr_and_not_a_page_on_stdout() {
+        let e = SparError::new(
+            "command failed (1): gh api --paginate x\n--- stderr ---\nwarning\nHTTP 502: Bad \
+             Gateway\n--- stdout ---\n[{\"body\":\"private review feedback\"}]",
+        );
+        assert_eq!("HTTP 502: Bad Gateway", e.reason());
+    }
+
+    #[test]
+    fn reason_is_the_exit_status_when_stderr_was_empty() {
+        let e = SparError::new(
+            "command failed (1): gh api --paginate x\n--- stdout ---\n[{\"body\":\"private\"}]",
+        );
+        assert_eq!("command failed (1): gh api --paginate x", e.reason());
+    }
+
+    #[test]
+    fn reason_is_the_last_line_of_any_other_error() {
+        assert_eq!("second", SparError::new("first\nsecond").reason());
+        assert_eq!("", SparError::new("").reason());
+    }
 }

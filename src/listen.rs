@@ -1830,8 +1830,7 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
                 }
                 Err(e) => {
                     next_sweep = now
-                        + backoff
-                            .failed("sweep the pull requests and assigned issues", e.last_line());
+                        + backoff.failed("sweep the pull requests and assigned issues", e.reason());
                     tick_failed = true;
                 }
             }
@@ -1883,7 +1882,7 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
                     let w = state.watched(number, p.kind);
                     w.failures += 1;
                     w.retry_after = now + dispatch_backoff_secs(w.failures);
-                    logwarn!("#{number}: could not read it: {}", e.last_line());
+                    logwarn!("#{number}: could not read it: {}", e.reason());
                     tick_failed = true;
                     save(&state);
                     continue;

@@ -2186,8 +2186,14 @@ fn cmd_post(
             continue;
         }
         // Through the style gate like anything else spar sends, so an edit that
-        // reintroduces a banned dash is caught rather than published.
-        match repo.comment_pr(*number, &text) {
+        // reintroduces a banned dash is caught rather than published. The
+        // comments are read on the checkout's host for the same reason as an
+        // answer's: `gh pr comment` posts there, and only a copy there is this
+        // review.
+        let posted = repo
+            .record_failed_write(repo.github_host())
+            .and_then(|host| repo.comment_pr_on(*number, &text, Some(host)));
+        match posted {
             Ok(url) => {
                 log!(
                     "posted to PR #{number}{}",

@@ -3231,9 +3231,11 @@ impl Repo {
         let root = format!("refs/spar/{namespace}/");
         let local = format!("{root}{branch}");
         let held = self.git(&["for-each-ref", "--format=%(refname)", &root])?;
-        for stale in held.lines().map(str::trim) {
+        // Untrimmed: a ref name can end in Unicode whitespace.
+        for stale in held.lines() {
             if refs_collide(stale, &local) {
-                self.git(&["update-ref", "-d", stale])?;
+                // A symbolic ref is deleted itself, not the branch it names.
+                self.git(&["update-ref", "--no-deref", "-d", stale])?;
             }
         }
         let refspec = format!("+refs/heads/{branch}:{local}");
@@ -10487,11 +10489,13 @@ pub fn merged_ref(number: i64) -> String {
 }
 
 /// Whether two refs cannot both exist because one would be a directory
-/// holding the other, as `a/b` and `a/b/c` would.
+/// holding the other, as `a/b` and `a/b/c` would. Case is ignored, because a
+/// case-insensitive filesystem also keeps `A/b/c` out of a loose `a/b`.
 fn refs_collide(a: &str, b: &str) -> bool {
     let nested = |outer: &str, inner: &str| {
         inner
-            .strip_prefix(outer)
+            .to_lowercase()
+            .strip_prefix(&outer.to_lowercase())
             .is_some_and(|rest| rest.starts_with('/'))
     };
     nested(a, b) || nested(b, a)
@@ -13984,7 +13988,9 @@ mod tests {
     fn refs_collide_only_when_one_would_hold_the_other() {
         assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/a/b"));
         assert!(refs_collide("refs/spar/fork/a/b/c", "refs/spar/fork/a"));
+        assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/A/b"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a"));
+        assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/A"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a-b"));
         assert!(!refs_collide("refs/spar/fork/a/b", "refs/spar/fork/a/c"));
     }
@@ -14029,6 +14035,32 @@ mod tests {
         // Each namespace only clears its own refs.
         assert!(repo
             .exact_ref_exists_checked(&work, "refs/spar/fork/release")
+            .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_ref_in_the_way_is_deleted_without_the_branch_it_names() {
+        let (_fixture, repo, work, _origin, fork) = denied_fixture("nested-symref", true);
+        let url = fork.to_str().unwrap();
+        test_git(
+            &work,
+            &[
+                "symbolic-ref",
+                "refs/spar/fork/release",
+                "refs/heads/issue-7",
+            ],
+        );
+        test_git(
+            &work,
+            &["push", "-q", url, "main:refs/heads/release/current"],
+        );
+
+        repo.fetch_into_spar_ref(url, "fork", "release/current")
+            .unwrap();
+
+        assert!(repo
+            .exact_ref_exists_checked(&work, "refs/heads/issue-7")
             .unwrap());
     }
 

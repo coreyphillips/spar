@@ -5676,21 +5676,29 @@ impl Repo {
         }
     }
 
-    /// Every review request made on a pull request, oldest first. None when
-    /// GitHub did not answer.
+    /// Every review request made on pull request `number` at `home`, oldest
+    /// first. None when GitHub did not answer.
     ///
     /// A review spar posts as a comment leaves the request it answered open,
     /// so `reviewRequests` alone cannot tell that request from one made after
     /// the review. When it was made can.
-    pub fn review_requests_made(&self, number: i64) -> Option<Vec<crate::model::ReviewRequested>> {
+    ///
+    /// `-f` for the owner and name, as `review_threads_at` explains.
+    pub(crate) fn review_requests_made(
+        &self,
+        number: i64,
+        home: &PrHome,
+    ) -> Option<Vec<crate::model::ReviewRequested>> {
         let text = self
             .gh(&[
                 "api",
                 "graphql",
-                "-F",
-                "owner={owner}",
-                "-F",
-                "repo={repo}",
+                "--hostname",
+                home.host,
+                "-f",
+                &format!("owner={}", home.owner),
+                "-f",
+                &format!("repo={}", home.name),
                 "-F",
                 &format!("number={number}"),
                 "-f",

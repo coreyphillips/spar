@@ -817,7 +817,7 @@ fn threads_or_rest(repo: &Repo, number: i64, host: &str) -> Result<(Vec<RawThrea
                 "could not read whether a thread is resolved on #{number}: {}\nFalling back \
                  to the comments endpoint: a thread you resolved by hand will still be read, \
                  and nothing will be resolved on this run.",
-                failure_reason(&e)
+                e.reason()
             ));
             let rows = repo
                 .pr_review_comments(number, host)
@@ -832,23 +832,8 @@ fn threads_or_rest(repo: &Repo, number: i64, host: &str) -> Result<(Vec<RawThrea
 fn unread(e: &crate::error::SparError, what: &str, number: i64) -> crate::error::SparError {
     e.with_message(format!(
         "could not read {what} on #{number}: {}",
-        failure_reason(e)
+        e.reason()
     ))
-}
-
-/// The line of a failed comment read that says why it failed: gh's last line
-/// on stderr, or the exit status when stderr was empty.
-///
-/// Not `last_line`: `proc::failure_message` puts stdout after stderr, and a
-/// paginated read that fails on a later page leaves the earlier pages on
-/// stdout. Their last line is somebody's comment, not gh's error.
-fn failure_reason(e: &crate::error::SparError) -> &str {
-    let before_stdout = e
-        .message()
-        .split("\n--- stdout ---")
-        .next()
-        .unwrap_or_default();
-    before_stdout.lines().next_back().unwrap_or(before_stdout)
 }
 
 /// Something somebody other than the viewer said on a pull request after a

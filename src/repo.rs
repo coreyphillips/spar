@@ -10491,10 +10491,12 @@ pub fn merged_ref(number: i64) -> String {
 /// Whether two refs cannot both exist because one would be a directory
 /// holding the other, as `a/b` and `a/b/c` would. Case is ignored, because a
 /// case-insensitive filesystem also keeps `A/b/c` out of a loose `a/b`.
-/// Lowercasing alone keeps `ς` and `σ` apart, which the filesystem does not.
+/// Lowercasing alone keeps `ς` and `σ` apart, and uppercasing first keeps `ẞ`
+/// and `ß` apart, but the filesystem treats each pair as one name.
 fn refs_collide(a: &str, b: &str) -> bool {
     let fold = |s: &str| -> String {
         s.chars()
+            .flat_map(char::to_lowercase)
             .flat_map(char::to_uppercase)
             .flat_map(char::to_lowercase)
             .collect()
@@ -13996,6 +13998,7 @@ mod tests {
         assert!(refs_collide("refs/spar/fork/a/b/c", "refs/spar/fork/a"));
         assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/A/b"));
         assert!(refs_collide("refs/spar/fork/ς", "refs/spar/fork/σ/current"));
+        assert!(refs_collide("refs/spar/fork/ẞ", "refs/spar/fork/ß/current"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/A"));
         assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a-b"));

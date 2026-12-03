@@ -277,6 +277,11 @@ on the fork is checked before any agent runs: one whose commits a pull request
 holds is replaced, and one with work nothing else has stops the run. Set
 `fork_when_denied = false` under `[loop]` to have the push fail instead.
 
+spar pushes to origin only when origin has a single push URL. git sends a push
+to every push URL a remote has, and spar checks and reports only one, so with
+more than one it pushes nothing. An issue stops before its agent works, and
+`checkin` keeps the fix commit locally and says why in its reply.
+
 `spar resume` and `spar checkin` carry on a pull request from your own fork,
 pushing to the fork. One from anybody else's fork is reviewed without being
 changed.

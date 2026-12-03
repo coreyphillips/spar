@@ -2475,6 +2475,8 @@ impl Repo {
             })?;
 
         self.replaceable_origin_tip(&branch, base)?;
+        // `publish_new_branch` refuses the same, after the agent's work.
+        self.refuse_several_push_urls(&PushTarget::Origin)?;
 
         // The same question of the fork a refused push would go to, asked here
         // rather than after an agent has spent its call implementing.
@@ -5136,6 +5138,7 @@ impl Repo {
         branch: &str,
         expected: Option<&str>,
     ) -> Result<()> {
+        self.refuse_several_push_urls(target)?;
         let expected = expected.map(str::trim).filter(|head| !head.is_empty());
         if let Some(head) = expected {
             self.refuse_push_that_drops(cwd, head)?;
@@ -5169,6 +5172,7 @@ impl Repo {
         // opening one does not move the tip, so no lease would notice it.
         let replaced = self.replaceable_origin_tip(branch, base)?;
         let origin = PushTarget::Origin;
+        self.refuse_several_push_urls(&origin)?;
         // An empty lease makes the push a create, refused if the branch has
         // appeared since.
         let lease = format!(
@@ -5449,6 +5453,39 @@ impl Repo {
         self.git_try(&["remote", "get-url", "--push", "origin"])
     }
 
+    /// Refuse a push to `target` that git would send to more than one place.
+    ///
+    /// git sends a push to origin to every push URL it has, or to every URL
+    /// when it has no push URL. spar checks and reports one destination, so a
+    /// second URL would take commits the run never mentions, even when the
+    /// first one refuses them. A fork is pushed to by a single URL.
+    ///
+    /// The first line is the reason, short enough for a reply on GitHub. The
+    /// URLs are not named because one can carry a token.
+    pub fn refuse_several_push_urls(&self, target: &PushTarget) -> Result<()> {
+        if !matches!(target, PushTarget::Origin) {
+            return Ok(());
+        }
+        let listed = self
+            .git(&["remote", "get-url", "--push", "--all", "origin"])
+            .map_err(|e| {
+                spar_err!(
+                    "could not read where a push to origin goes\nNothing was pushed. {}",
+                    e.last_line()
+                )
+            })?;
+        let count = listed.lines().filter(|url| !url.trim().is_empty()).count();
+        if count > 1 {
+            bail!(
+                "origin has {count} push URLs and git pushes to every one of them\nNothing was \
+                 pushed: spar pushes only to a remote with a single push URL. Leave origin the \
+                 one for this repository and run spar again. `git remote get-url --push --all \
+                 origin` lists them."
+            );
+        }
+        Ok(())
+    }
+
     /// Where spar can push a pull request's branch: origin for a branch in
     /// this repository, the fork for one on the authenticated user's own fork,
     /// such as one spar opened after origin refused it, and nowhere for
@@ -5516,6 +5553,8 @@ impl Repo {
         cwd: &Path,
         branch: &str,
     ) -> std::result::Result<(), SplitPushError> {
+        self.refuse_several_push_urls(&PushTarget::Origin)
+            .map_err(|e| SplitPushError::new(e.to_string(), false))?;
         let remote_ref = format!("refs/heads/{branch}");
         let lease = format!("--force-with-lease={remote_ref}:");
         let refspec = format!("HEAD:{remote_ref}");
@@ -13315,6 +13354,115 @@ mod tests {
             second.trim(),
             test_git(&fork, &["rev-parse", "issue-7"]).trim()
         );
+    }
+
+    /// `denied_fixture` with origin's push URLs set to origin, which refuses
+    /// every push, and then the fork, which has `issue-7` at the seed commit.
+    #[cfg(unix)]
+    fn two_push_url_fixture(tag: &str) -> (ReviewFixture, Repo, PathBuf, PathBuf, PathBuf, String) {
+        let (fixture, repo, work, origin, fork) = denied_fixture(tag, true);
+        let seed = test_git(&work, &["rev-parse", "main"]).trim().to_string();
+        test_git(
+            &work,
+            &[
+                "push",
+                "-q",
+                fork.to_str().unwrap(),
+                "main:refs/heads/issue-7",
+            ],
+        );
+        for url in [&origin, &fork] {
+            test_git(
+                &work,
+                &[
+                    "remote",
+                    "set-url",
+                    "--add",
+                    "--push",
+                    "origin",
+                    url.to_str().unwrap(),
+                ],
+            );
+        }
+        (fixture, repo, work, origin, fork, seed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_push_to_an_origin_with_two_push_urls_reaches_neither() {
+        let (_fixture, repo, work, origin, fork, seed) = two_push_url_fixture("two-urls");
+        // A pull request's branch on both, which origin's hook refuses to
+        // move the way a protected branch does.
+        test_git(&origin, &["update-ref", "refs/heads/issue-7", &seed]);
+
+        let err = repo
+            .push_to(&work, &PushTarget::Origin, "issue-7", Some(&seed))
+            .unwrap_err();
+
+        assert_eq!(seed, test_git(&fork, &["rev-parse", "issue-7"]).trim());
+        assert_eq!(seed, test_git(&origin, &["rev-parse", "issue-7"]).trim());
+        assert_eq!(
+            "origin has 2 push URLs and git pushes to every one of them",
+            err.first_line()
+        );
+        assert!(err.to_string().contains("Nothing was pushed"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_and_split_branches_are_not_published_to_an_origin_with_two_push_urls() {
+        let (_fixture, repo, work, _origin, fork, _seed) = two_push_url_fixture("two-urls-new");
+        test_git(&fork, &["branch", "-D", "issue-7"]);
+
+        let err = repo
+            .publish_new_branch(&work, "issue-7", "main")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.starts_with("origin has 2 push URLs"), "{err}");
+        assert!(test_git(&fork, &["branch", "--list", "issue-7"])
+            .trim()
+            .is_empty());
+        let err = repo
+            .refuse_issue_branch_rebuild(7, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("origin has 2 push URLs"), "{err}");
+        let err = repo.push_split_branch(&work, "split-7-1").unwrap_err();
+        assert!(
+            err.to_string().starts_with("origin has 2 push URLs"),
+            "{err}"
+        );
+        assert!(!err.retain_worktree());
+    }
+
+    /// git falls back to the URL when a remote has no push URL, and to every
+    /// URL when it has several.
+    #[cfg(unix)]
+    #[test]
+    fn an_origin_with_one_push_url_is_pushed_to_and_two_urls_are_refused() {
+        let (_fixture, repo, work, _origin, fork) = denied_fixture("one-url", true);
+        let fork_url = fork.to_str().unwrap();
+        test_git(&work, &["remote", "set-url", "--push", "origin", fork_url]);
+
+        repo.push_to(&work, &PushTarget::Origin, "issue-7", None)
+            .unwrap();
+        assert_eq!(
+            test_git(&work, &["rev-parse", "HEAD"]).trim(),
+            test_git(&fork, &["rev-parse", "issue-7"]).trim()
+        );
+
+        test_git(&work, &["config", "--unset-all", "remote.origin.pushurl"]);
+        test_git(&work, &["remote", "set-url", "--add", "origin", fork_url]);
+        let err = repo
+            .refuse_several_push_urls(&PushTarget::Origin)
+            .unwrap_err();
+        assert!(
+            err.first_line().starts_with("origin has 2 push URLs"),
+            "{err}"
+        );
+        let fork_target = PushTarget::Fork(repo.fork.get().unwrap().clone());
+        repo.refuse_several_push_urls(&fork_target).unwrap();
     }
 
     /// What a closed pull request leaves on the fork: a branch with nothing

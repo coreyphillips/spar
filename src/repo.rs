@@ -7768,11 +7768,12 @@ impl Repo {
 
     /// An issue as the REST API returns it, which is the one read that says
     /// who filed it in the shape a comment has: `user` with its `type`, and
-    /// `author_association`, neither of which `gh issue view` gives.
+    /// `author_association`, neither of which `gh issue view` gives. Read on
+    /// this checkout's host, where `gh issue comment` posts an answer to it.
     pub fn issue_row(&self, number: i64) -> Result<Value> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{number}");
         let text = self
-            .gh(&["api", &path])
+            .gh(&["api", &path, "--hostname", self.github_host()?])
             .map_err(|e| spar_err!("could not read issue #{number}: {}", e.last_line()))?;
         serde_json::from_str(&text)
             .map_err(|e| spar_err!("unexpected shape for issue #{number}: {e}"))

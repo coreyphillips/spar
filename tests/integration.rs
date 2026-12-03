@@ -9590,7 +9590,7 @@ case "$*" in
   "pr view {number} "*) printf '%s\n' '{{"number":{number},"url":"https://github.com/example/project/pull/{number}","title":"PR {number}","body":"","headRefName":"feature-{number}","baseRefName":"main","state":"{state}","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
   "api repos/{{owner}}/{{repo}}/issues/{number} --jq"*) printf 'pr\n' ;;
   "api repos/{{owner}}/{{repo}}/issues/42 --jq"*) printf 'issue\n' ;;
-  "api repos/{{owner}}/{{repo}}/issues/42")
+  "api repos/{{owner}}/{{repo}}/issues/42 --hostname github.com")
     if [ -f "${{SPAR_FAKE_ISSUE_ROW:-/nonexistent}}" ]; then cat "$SPAR_FAKE_ISSUE_ROW"
     else printf '%s\n' '{{"number":42,"title":"Retry smarter","state":"open","html_url":"https://github.com/example/project/issues/42","user":{{"login":"bob","type":"User"}},"author_association":"NONE","body":"please","created_at":"2026-10-20T09:00:00Z"}}'; fi ;;
   "issue comment 42 "*) : ;;
@@ -11013,6 +11013,57 @@ fn listen_schedules_a_second_look_for_an_enterprise_mention() {
     }
     asked_enterprise_only(&log);
     assert_eq!(0, l.agent_calls(), "{out}");
+}
+
+/// An Enterprise issue mention is answered from the issue on that host and
+/// posted there. gh's default host has no such repository, and a same-numbered
+/// issue there must never be what the answer is drawn from.
+#[test]
+#[cfg(unix)]
+fn listen_answers_an_enterprise_issue_mention_from_that_host() {
+    let l = Listening::new("listenghanswer", ANSWER_DRAFT, ANSWER_CHECK, "");
+    let row = asking_issue(&l);
+    let row = std::fs::read_to_string(row).unwrap();
+    l.with_gh(&format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "repo view --json nameWithOwner --jq .nameWithOwner") printf 'example/project\n' ;;
+  "api repos/{{owner}}/{{repo}}/issues/42 --jq "*"--hostname ghe.example.com") printf 'issue\n' ;;
+  "api user --hostname ghe.example.com --jq .login") printf 'viewer\n' ;;
+  "api -i repos/{{owner}}/{{repo}}/notifications?"*" --hostname ghe.example.com")
+    printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n'
+    printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"Issue 42","url":"https://ghe.example.com/api/v3/repos/example/project/issues/42","latest_comment_url":null,"type":"Issue"}}}}]' ;;
+  "api repos/{{owner}}/{{repo}}/issues/42 --hostname ghe.example.com") printf '%s\n' '{row}' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api user --jq .login") printf 'someone-else\n' ;;
+  "api graphql "*filterBy*) printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
+  "api -i "*) printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{{"message":"Not Found"}}\n'; exit 1 ;;
+  "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
+  "issue view 42 "*) printf '%s\n' '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"OPEN","url":"https://ghe.example.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}' ;;
+  "pr list "*) printf '[]\n' ;;
+  "issue comment 42 "*) : ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#
+    ));
+
+    let (ok, out, log) = l.run(&["42", "--once", "--since", "1d"]);
+
+    assert!(ok, "{out}\n{log}");
+    assert!(
+        out.contains("#42: about to answer what it asks of you after a mention"),
+        "{out}"
+    );
+    assert_eq!(2, l.agent_calls(), "{out}");
+    assert!(log.contains("\nissue comment 42 "), "{log}");
+    for read in log.lines().filter(|c| c.contains("issues/42")) {
+        assert!(
+            read.ends_with("--hostname ghe.example.com"),
+            "{read}\n{log}"
+        );
+    }
 }
 
 /// `spar listen 42` acts on #42 and nothing else. Work a run over the whole

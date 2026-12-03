@@ -9531,6 +9531,8 @@ fn merged_refuses_the_flags_that_shape_a_posted_review() {
 /// `SPAR_FAKE_COMMENTS_FAIL=1` fails the read of the pull request's comments,
 /// and `SPAR_FAKE_COMMENTS_PAGE_FAILS=1` fails it after a page;
 /// `SPAR_FAKE_INLINE_PAGE_FAILS=1` fails its inline comments after a page;
+/// `SPAR_FAKE_NOTE_FAILS=1` fails `gh pr comment` with a 503, and every
+/// comments read after it after a page;
 /// `$SPAR_FAKE_COMMENTS` is the comments on the pull request and on issue 42,
 /// none when it is missing;
 /// `SPAR_FAKE_ISSUE_STATE` is issue 42's state; `$SPAR_FAKE_LINKED` is the
@@ -9599,7 +9601,7 @@ case "$*" in
   "api repos/{{owner}}/{{repo}}/compare/"*) printf '3\n' ;;
   "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com")
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
-    if [ "${{SPAR_FAKE_COMMENTS_PAGE_FAILS:-}}" = 1 ]; then
+    if [ "${{SPAR_FAKE_COMMENTS_PAGE_FAILS:-}}" = 1 ] || {{ [ "${{SPAR_FAKE_NOTE_FAILS:-}}" = 1 ] && grep -q '^pr comment ' "$SPAR_FAKE_GH_LOG"; }}; then
       printf '%s\n' '[{{"id":1,"body":"private review feedback","user":{{"login":"alice","type":"User"}},"author_association":"OWNER","created_at":"2026-10-20T10:00:00Z"}}]'
       printf 'HTTP 502: Bad Gateway\n' >&2; exit 1
     fi
@@ -9625,7 +9627,8 @@ case "$*" in
     else printf '%s\n' '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[]}}}}}}}}}}'; fi ;;
   "api -X POST repos/example/project/pulls/{number}/reviews --hostname github.com "*)
     if [ "${{SPAR_FAKE_REVIEW_FAILS:-}}" = 1 ]; then printf 'gh: Unprocessable Entity (HTTP 422)\n' >&2; exit 1; fi ;;
-  "pr comment "*) : ;;
+  "pr comment "*)
+    if [ "${{SPAR_FAKE_NOTE_FAILS:-}}" = 1 ]; then printf 'HTTP 503: Service Unavailable\n' >&2; exit 1; fi ;;
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
 esac"#
     )
@@ -10267,6 +10270,38 @@ fn a_request_answered_with_the_standing_note_is_not_raised_again_by_the_sweep() 
     assert!(!out.contains("#7: your review was requested"), "{out}");
     assert!(!out.contains("about to take a second look"), "{out}");
     assert_eq!(1, log.matches("pr comment 7 ").count(), "{log}");
+}
+
+/// A standing note that fails, and whose read back fails on a later page,
+/// says gh's error for each. The read leaves the earlier pages on stdout, and
+/// the outcome used to print a comment from them in place of the 502.
+#[test]
+#[cfg(unix)]
+fn a_note_that_cannot_be_verified_says_the_error_and_not_the_page() {
+    let l = Listening::refusing(
+        "listennoteunverified",
+        &listen_gh(7, "aaa", "alice", "OPEN"),
+    );
+    write_record(&l.fx, 7, &blocking_record("aaa"));
+    l.with_prs(&[sweep_row(7, "aaa", "alice")]);
+    l.asked_again();
+
+    let (ok, out, log) = l.run_with(&["--once"], &[("SPAR_FAKE_NOTE_FAILS", "1")]);
+
+    assert!(!ok, "{out}");
+    assert_eq!(1, log.matches("pr comment 7 ").count(), "{log}");
+    let after = log.split("pr comment 7 ").nth(1).unwrap_or_default();
+    assert!(after.contains("issues/7/comments"), "{log}");
+    assert!(
+        out.contains(
+            "could not post the note: could not comment on #7. HTTP 503: Service Unavailable \
+             The result could not be verified: HTTP 502: Bad Gateway"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("private review feedback"), "{out}");
+    assert!(l.state()["pending"]["7"].is_object(), "{}", l.state());
+    assert_eq!(0, l.agent_calls(), "{out}");
 }
 
 /// `spar review` without `--verdict` posts its review as a comment, which

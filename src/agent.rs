@@ -417,9 +417,63 @@ impl Agent {
 
     pub fn extract(&self, stdout: &str) -> Result<String> {
         match self.spec.output {
-            OutputMode::Text | OutputMode::Json => Ok(stdout.trim().to_string()),
+            OutputMode::Text => Ok(stdout.trim().to_string()),
+            OutputMode::Json if self.reads_a_json_field() => self.extract_json(stdout),
+            OutputMode::Json => Ok(stdout.trim().to_string()),
             OutputMode::Jsonl => self.extract_jsonl(stdout),
         }
+    }
+
+    /// True for a `json` agent whose answer is one field of the object rather
+    /// than the whole of stdout.
+    fn reads_a_json_field(&self) -> bool {
+        self.spec.output == OutputMode::Json
+            && !self
+                .spec
+                .message_path
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+    }
+
+    /// The answer inside a CLI's one JSON object.
+    ///
+    /// The object is read whole, not line by line, because the CLIs that print
+    /// one print it pretty: Grok Build's `--output-format json` spreads a
+    /// single object over a screenful of lines, none of which parses alone.
+    ///
+    /// Stdout that holds no object at all is returned as it is. A CLI that
+    /// ignored the format flag and printed prose has still answered, and the
+    /// parser that reads the answer says what is wrong with it better than an
+    /// empty string would.
+    fn extract_json(&self, stdout: &str) -> Result<String> {
+        let objects = json_objects(stdout);
+        if objects.is_empty() {
+            return Ok(stdout.trim().to_string());
+        }
+        // The last object that carries the field, because a CLI that reports
+        // a step before its answer reports it first. `message_match` narrows
+        // the choice when one is given; with none, any object will do.
+        let path = self.spec.message_path.as_deref().unwrap_or("");
+        let wanted = &self.spec.message_match;
+        let answer = objects
+            .iter()
+            .rev()
+            .filter(|object| wanted.is_empty() || matches(object, wanted))
+            .find_map(|object| dig(object, path).and_then(as_text));
+        if let Some(text) = answer {
+            return Ok(text.trim().to_string());
+        }
+        let reasons = error_reasons(&objects);
+        if !reasons.is_empty() {
+            return Err(SparError::call_failed(format!(
+                "agent '{}' failed: {}",
+                self.spec.name,
+                reasons.join("; ")
+            )));
+        }
+        Ok(String::new())
     }
 
     fn extract_jsonl(&self, stdout: &str) -> Result<String> {
@@ -460,37 +514,16 @@ impl Agent {
     /// Why an event stream says it failed, in words rather than as JSON.
     ///
     /// The reason a CLI gives is a field inside the event, not the event, and
-    /// printing the object around it is what made a failure unreadable. Two
-    /// shapes cover what the CLIs here emit: a `message` on the event, and a
-    /// `message` on an `error` inside it.
-    ///
-    /// Deduplicated, because one refusal reported as an `error` twice and a
-    /// `turn.failed` once is one reason and not three.
+    /// printing the object around it is what made a failure unreadable.
+    /// `error_reasons` finds it, for one event per line.
     fn error_events(&self, stdout: &str) -> Vec<String> {
-        let mut reasons: Vec<String> = Vec::new();
-        for line in stdout.lines() {
-            let line = line.trim();
-            if !line.starts_with('{') {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if !matches!(
-                event.get("type").and_then(Value::as_str),
-                Some("turn.failed") | Some("error")
-            ) {
-                continue;
-            }
-            let reason = dig(&event, "message")
-                .or_else(|| dig(&event, "error.message"))
-                .and_then(as_text)
-                .unwrap_or_else(|| truncate(&event.to_string(), 400));
-            if !reason.trim().is_empty() && !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
-        }
-        reasons
+        let events: Vec<Value> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('{'))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        error_reasons(&events)
     }
 
     /// Why the call failed, said in the agent's own terms.
@@ -505,10 +538,13 @@ impl Agent {
     /// the condition that led to the refusal while the refusal itself goes to
     /// stdout.
     fn call_failure(&self, argv: &[String], out: &proc::Output) -> SparError {
-        if self.spec.output != OutputMode::Jsonl {
-            return SparError::call_failed(proc::failure_message(argv, out));
-        }
-        let reasons = self.error_events(&out.stdout);
+        let reasons = match self.spec.output {
+            OutputMode::Jsonl => self.error_events(&out.stdout),
+            OutputMode::Json if self.reads_a_json_field() => {
+                error_reasons(&json_objects(&out.stdout))
+            }
+            _ => Vec::new(),
+        };
         if reasons.is_empty() {
             return SparError::call_failed(proc::failure_message(argv, out));
         }
@@ -1508,6 +1544,57 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// Every JSON object on stdout, however many lines each one spans.
+///
+/// Reading starts at the first line that opens an object, so a notice a CLI
+/// prints ahead of its output does not hide the object behind it. It stops at
+/// the first thing that is not JSON, which keeps what was read before it.
+fn json_objects(stdout: &str) -> Vec<Value> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in stdout.split_inclusive('\n') {
+        if line.trim_start().starts_with('{') {
+            start = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    serde_json::Deserializer::from_str(&stdout[start..])
+        .into_iter::<Value>()
+        .map_while(|value| value.ok())
+        .filter(Value::is_object)
+        .collect()
+}
+
+/// Why a set of events says the call failed, in words rather than as JSON.
+///
+/// Two shapes cover what the CLIs here emit: a `message` on the event, and a
+/// `message` on an `error` inside it. Deduplicated, because one refusal
+/// reported as an `error` twice and a `turn.failed` once is one reason and not
+/// three.
+fn error_reasons(events: &[Value]) -> Vec<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    for event in events {
+        if !matches!(
+            event.get("type").and_then(Value::as_str),
+            Some("turn.failed") | Some("error")
+        ) {
+            continue;
+        }
+        let reason = dig(event, "message")
+            .or_else(|| dig(event, "error.message"))
+            .and_then(as_text)
+            .unwrap_or_else(|| truncate(&event.to_string(), 400));
+        if !reason.trim().is_empty() && !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    reasons
+}
+
 // ---------------------------------------------------------------------------
 // Temporary schema file
 // ---------------------------------------------------------------------------
@@ -1616,6 +1703,54 @@ pub fn correlation_warning(agents: &[Agent]) -> Option<String> {
     None
 }
 
+/// The Cursor CLI's names, which Grok Build can take over.
+const CURSOR_CLI_NAMES: &[&str] = &["cursor-agent", "agent"];
+
+/// True when the file at the end of `bin`'s links is Grok Build.
+///
+/// Every route to it ends at the same file: its installer and the Cursor CLI's
+/// `update --channel grok` both point names at `~/.grok/bin/agent-host`, which
+/// links on to `downloads/agent-host-<version>-<platform>`. The legacy Cursor
+/// CLI ends at a script called `cursor-agent` instead.
+fn is_grok_build(bin: &Path) -> bool {
+    std::fs::canonicalize(bin)
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("agent-host"))
+        })
+        .unwrap_or(false)
+}
+
+/// A Cursor CLI name that now runs Grok Build.
+///
+/// Cursor became Grok Build on 30 November 2026, and `cursor-agent update
+/// --channel grok` repoints `agent`, `grok` and sometimes `cursor-agent` at the
+/// new binary. Nothing about the run changes on spar's side, so nothing would
+/// say so: the cursor preset keeps passing the legacy CLI's flags to a CLI that
+/// only promises to keep `agent` automations working, and keeps describing
+/// itself as Cursor. Said rather than refused, because those flags may well
+/// still work.
+pub fn switched_cli_warning(agent: &Agent) -> Option<String> {
+    let program = Path::new(agent.program()).file_name()?.to_str()?;
+    if !CURSOR_CLI_NAMES.contains(&program) {
+        return None;
+    }
+    let bin = agent.resolve_bin().ok()?;
+    if !is_grok_build(bin) {
+        return None;
+    }
+    let target = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    Some(format!(
+        "agent '{}' runs {program}, which now resolves to Grok Build ({}). Its command is the \
+         legacy Cursor CLI's. Use preset = \"grok\" to drive Grok Build with its own flags, or \
+         run `cursor-agent update --channel cursor` to go back to the Cursor CLI.",
+        agent.name(),
+        target.display()
+    ))
+}
+
 /// Build every configured agent, resolving each binary up front so a missing
 /// CLI fails before any model is billed.
 pub fn build(cfg: &crate::config::Config) -> Result<Vec<Agent>> {
@@ -1638,6 +1773,11 @@ pub fn build(cfg: &crate::config::Config) -> Result<Vec<Agent>> {
                     agent.name(),
                     backup.program()
                 );
+            }
+        }
+        for one in std::iter::once(agent).chain(agent.fallback()) {
+            if let Some(warning) = switched_cli_warning(one) {
+                logwarn!("{warning}");
             }
         }
     }
@@ -1904,6 +2044,90 @@ mod tests {
         assert_eq!("one\ntwo", a.extract(stream).unwrap());
     }
 
+    fn json_agent(path: Option<&str>) -> Agent {
+        let mut spec = spec(vec![one("grok")]);
+        spec.name = "grok".into();
+        spec.output = OutputMode::Json;
+        spec.message_path = path.map(str::to_string);
+        Agent::with_bin(spec, "/fake/grok")
+    }
+
+    /// What Grok Build prints for `--output-format json`: one object, pretty,
+    /// over many lines, none of which parses on its own.
+    const GROK_JSON: &str = r#"{
+  "text": "the answer\nover two lines",
+  "stopReason": "end_turn",
+  "sessionId": "abc123",
+  "requestId": "xyz789",
+  "num_turns": 7,
+  "usage": {
+    "input_tokens": 7210,
+    "output_tokens": 1893
+  },
+  "total_cost_usd": 0.01268905
+}
+"#;
+
+    #[test]
+    fn json_with_a_path_reads_the_field_from_a_pretty_object() {
+        assert_eq!(
+            "the answer\nover two lines",
+            json_agent(Some("text")).extract(GROK_JSON).unwrap()
+        );
+    }
+
+    /// A notice ahead of the object does not hide it.
+    #[test]
+    fn json_with_a_path_skips_what_comes_before_the_object() {
+        let stdout = format!("A new version is available.\n{GROK_JSON}");
+        assert_eq!(
+            "the answer\nover two lines",
+            json_agent(Some("text")).extract(&stdout).unwrap()
+        );
+    }
+
+    /// Without a path, `json` is what it always was: the whole of stdout.
+    #[test]
+    fn json_without_a_path_is_still_the_whole_of_stdout() {
+        assert_eq!(
+            GROK_JSON.trim(),
+            json_agent(None).extract(GROK_JSON).unwrap()
+        );
+    }
+
+    /// A CLI that printed prose instead has still answered.
+    #[test]
+    fn json_with_a_path_hands_back_prose_it_could_not_parse() {
+        assert_eq!(
+            "plain words",
+            json_agent(Some("text")).extract("plain words\n").unwrap()
+        );
+    }
+
+    /// Grok Build's failure shape, said in words.
+    #[test]
+    fn a_json_error_object_is_a_failure_with_its_reason() {
+        let err = json_agent(Some("text"))
+            .extract(r#"{"type":"error","message":"Couldn't start session: not signed in"}"#)
+            .unwrap_err();
+        assert!(err.message().contains("not signed in"), "{}", err.message());
+    }
+
+    #[test]
+    fn a_failed_json_call_reports_the_reason_and_not_the_object() {
+        let agent = json_agent(Some("text"));
+        let err = agent.call_failure(
+            &["grok".to_string()],
+            &failed(
+                "{\n  \"type\": \"error\",\n  \"message\": \"Run `grok login` first\"\n}\n",
+                "",
+            ),
+        );
+        let text = err.message();
+        assert!(text.contains("Run `grok login` first"), "{text}");
+        assert!(text.contains("could not answer"), "{text}");
+    }
+
     #[test]
     fn dig_walks_a_dotted_path() {
         let v: Value = serde_json::from_str(r#"{"a":{"b":{"c":1}}}"#).unwrap();
@@ -2052,6 +2276,56 @@ mod tests {
             named("b", paths[1].to_str().unwrap(), Some("fable")),
         ];
         assert!(correlation_warning(&agents).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `name` linked to `target` in a fresh directory, as an installer leaves
+    /// it, and an agent whose command names it.
+    #[cfg(unix)]
+    fn linked_cli(tag: &str, name: &str, target: &str) -> (PathBuf, Agent) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("spar-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join(target);
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join(name);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut spec = spec(vec![one(name)]);
+        spec.name = "codex-fallback".into();
+        (dir, Agent::with_bin(spec, link))
+    }
+
+    /// `cursor-agent update --channel grok` leaves cursor-agent pointing at
+    /// Grok Build, and nothing on spar's side would say so.
+    #[cfg(unix)]
+    #[test]
+    fn a_cursor_agent_that_now_runs_grok_build_is_named() {
+        let (dir, agent) = linked_cli("switched", "cursor-agent", "agent-host-2.0.7-macos-aarch64");
+        let msg = switched_cli_warning(&agent).expect("should warn");
+        assert!(msg.contains("codex-fallback"), "{msg}");
+        assert!(msg.contains("agent-host-2.0.7-macos-aarch64"), "{msg}");
+        assert!(msg.contains("preset = \"grok\""), "{msg}");
+        assert!(msg.contains("--channel cursor"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The legacy Cursor CLI ends at a script named for itself.
+    #[cfg(unix)]
+    #[test]
+    fn the_legacy_cursor_cli_stays_quiet() {
+        let (dir, agent) = linked_cli("legacy", "cursor-agent", "cursor-agent-script");
+        assert!(switched_cli_warning(&agent).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The grok preset reaching Grok Build is the point of it, not a switch.
+    #[cfg(unix)]
+    #[test]
+    fn grok_reaching_grok_build_stays_quiet() {
+        let (dir, agent) = linked_cli("native", "grok", "agent-host-2.0.7-macos-aarch64");
+        assert!(switched_cli_warning(&agent).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

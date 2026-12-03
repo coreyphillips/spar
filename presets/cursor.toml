@@ -1,11 +1,21 @@
-# Cursor CLI, headless. Installed separately from the Cursor editor, which
-# ships no agent binary of its own:
+# Cursor CLI, headless: the legacy one. Cursor was renamed Grok Build on 30
+# November 2026, and its CLI is now `grok`, which the grok preset drives. This
+# one stays for an install still on the Cursor channel, which the announcement
+# says keeps working. Installed separately from the Cursor editor, which ships
+# no agent binary of its own:
 #
 #   curl https://cursor.com/install -fsS | bash
 #
 # The installer symlinks both `agent` and `cursor-agent` to the same binary.
 # This preset asks for the longer one: `agent` is a common enough word to be
-# something else on a PATH, and being wrong about that is silent.
+# something else on a PATH, and being wrong about that is silent. Since the
+# rename it is also the name Grok Build's installer takes over, while it
+# leaves an existing `cursor-agent` alone.
+#
+# `cursor-agent update --channel grok` is different: it can point
+# `cursor-agent` itself at Grok Build. spar says so at startup and in `spar
+# doctor`, because nothing else would. `cursor-agent update --channel cursor`
+# goes back.
 #
 # Models come from your Cursor subscription rather than from a key you hold, so
 # the roster changes without spar knowing, and what your plan covers is not the
@@ -17,7 +27,8 @@
 #
 # No structured output flag, so spar asks for JSON in the prompt and parses it
 # back out. That is the one thing this preset gives up against codex and claude,
-# and it is why cursor is a better backup than it is a primary.
+# and it is why cursor is a better backup than it is a primary. Grok Build has
+# no schema flag in its 2.x docs either, but it does have a real effort flag.
 command = [
   "cursor-agent", "--print",
   ["--model", "{model}"],

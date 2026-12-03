@@ -5699,6 +5699,9 @@ impl Repo {
     /// this is the only way `spar listen` learns that somebody assigned an
     /// issue to themselves.
     pub fn sweep_assigned_issues(&self, login: &str) -> Result<Vec<crate::model::AssignedIssue>> {
+        // On this checkout's host, where `login` is: gh's default host can
+        // hold a same-named repository with a different person of that name.
+        let host = self.github_host()?;
         let text = self.gh(&[
             "api",
             "graphql",
@@ -5710,6 +5713,8 @@ impl Repo {
             &format!("login={login}"),
             "-f",
             &format!("query={}", assigned_issues_query()),
+            "--hostname",
+            host,
         ])?;
         parse_assigned_issues(&text)
             .ok_or_else(|| spar_err!("unexpected shape for the issues assigned to {login}"))
@@ -5718,6 +5723,7 @@ impl Repo {
     /// Who issue `number` is assigned to now, and when each assignment was
     /// made.
     pub fn issue_assignments(&self, number: i64) -> Result<crate::model::AssignedIssue> {
+        let host = self.github_host()?;
         let text = self.gh(&[
             "api",
             "graphql",
@@ -5729,6 +5735,8 @@ impl Repo {
             &format!("number={number}"),
             "-f",
             &format!("query={}", issue_assignments_query()),
+            "--hostname",
+            host,
         ])?;
         parse_issue_assignments(&text)
             .ok_or_else(|| spar_err!("unexpected shape for the assignments on #{number}"))

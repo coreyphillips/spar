@@ -11037,9 +11037,9 @@ case "$*" in
     printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"Issue 42","url":"https://ghe.example.com/api/v3/repos/example/project/issues/42","latest_comment_url":null,"type":"Issue"}}}}]' ;;
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname ghe.example.com") printf '%s\n' '{row}' ;;
   "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api graphql "*filterBy*" --hostname ghe.example.com") printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
   *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
   "api user --jq .login") printf 'someone-else\n' ;;
-  "api graphql "*filterBy*) printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
   "api -i "*) printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{{"message":"Not Found"}}\n'; exit 1 ;;
   "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
   "issue view 42 "*) printf '%s\n' '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"OPEN","url":"https://ghe.example.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}' ;;

@@ -26,6 +26,8 @@ pub enum ErrorKind {
     /// killed. Nothing about the call went wrong, so nothing is retried or
     /// handed to a fallback: the next thing to do is stop.
     Interrupted,
+    /// The push destination could not be verified before an attempt.
+    PushDestination,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +74,13 @@ impl SparError {
         }
     }
 
+    pub(crate) fn push_destination(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ErrorKind::PushDestination,
+        }
+    }
+
     /// Replace the explanation without changing how callers classify the
     /// failure. Recovery checks use this after safely observing changed work:
     /// the call must not be retried, but its original failure kind still tells
@@ -91,7 +100,10 @@ impl SparError {
     pub fn worth_retrying(&self) -> bool {
         !matches!(
             self.kind,
-            ErrorKind::TimedOut | ErrorKind::UncertainWrite | ErrorKind::Interrupted
+            ErrorKind::TimedOut
+                | ErrorKind::UncertainWrite
+                | ErrorKind::Interrupted
+                | ErrorKind::PushDestination
         )
     }
 

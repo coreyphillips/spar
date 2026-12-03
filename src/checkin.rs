@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::agent::{self, Agent};
 use crate::comments::{self, Gathered, Pending};
 use crate::config::{Access, Call, Config, PrComments, Trust};
-use crate::error::Result;
+use crate::error::{ErrorKind, Result};
 use crate::model::{
     Answered, Ask, CheckDoc, CheckinDoc, CommentCheck, CommentVerdict, Dispute, FixReport,
     IssueRun, PrView, Status,
@@ -1340,15 +1340,6 @@ fn implement(
     // `before` is the pull request's own head as spar found it, so a
     // person's commit message on their own branch is never rewritten.
     repo.rewrite_commits_if_needed(work_dir, cfg.base_branch(), Some(before.as_str()))?;
-    // Asked here as well as in `push_to` so the reply can say why.
-    if let Err(e) = repo.refuse_several_push_urls(target) {
-        logwarn!("#{number}: nothing is being claimed as fixed.\n{e}");
-        downgrade(items, e.first_line());
-        return Ok(FixPublication::Unpublished(format!(
-            "the local fix commit was kept at {}: {e}",
-            work_dir.display()
-        )));
-    }
     match repo.push_to(work_dir, target, branch, Some(before.as_str())) {
         Ok(()) => {
             for item in items.iter_mut().filter(|i| i.ask == Ask::Implement) {
@@ -1359,7 +1350,12 @@ fn implement(
         }
         Err(e) => {
             logwarn!("#{number}: could not push, so nothing is being claimed as fixed.\n{e}");
-            downgrade(items, "the push was refused");
+            let why = if e.kind() == ErrorKind::PushDestination {
+                e.first_line()
+            } else {
+                "the push was refused"
+            };
+            downgrade(items, why);
             Ok(FixPublication::Unpublished(format!(
                 "the local fix commit was kept at {} because the push was refused: {e}",
                 work_dir.display()

@@ -946,7 +946,7 @@ fn split_pr_inner(
     }
     // Before any part is built. `push_split_branch` refuses the same, but a
     // refusal there reads as another writer taking the branch name.
-    repo.refuse_several_push_urls(&PushTarget::Origin)?;
+    repo.refuse_several_push_urls(repo.root(), &PushTarget::Origin)?;
 
     let parent = Parent {
         number,

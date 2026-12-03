@@ -1623,10 +1623,14 @@ model = "gpt-5.6-sol"
         assert_eq!("-p", flat[prompt - 1].as_str());
         assert!(flat.iter().any(|a| a.as_str() == "--no-auto-update"));
         assert!(flat.iter().any(|a| a.as_str() == "{effort}"));
-        assert!(
-            spec.models.is_empty(),
-            "no model ID has been checked against a running grok"
-        );
+        // Under a subscription sign in, grok 2.0.9 fails every call that
+        // carries a schema, so the preset must not ask for one.
+        assert!(!flat.iter().any(|a| a.contains("{schema")));
+        // The suggested model leads, and is Grok's own: an included model and
+        // a family neither claude nor codex runs.
+        assert_eq!(Some("grok-4.7"), spec.models.first().map(String::as_str));
+        // grok 2.0.9 refuses `--effort max` on every model it offers.
+        assert!(!spec.efforts.iter().any(|e| e == "max"));
     }
 
     /// ChatGPT 26.924 moved the bundled CLI from `Resources/codex` to

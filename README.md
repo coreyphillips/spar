@@ -1872,12 +1872,25 @@ grok login          # or set XAI_API_KEY
 grok models         # the source of truth for what `model` accepts
 ```
 
-It has a real effort flag, so `effort` and the effort schedule reach it, though
-a model accepts only the levels its own menu lists. Its 2.x docs list no
-structured output flag, so spar asks for JSON in the prompt and parses it back,
-which is why it makes a better backup than a primary. If `grok --help` on your
-install lists `--json-schema`, adding `["--json-schema", "{schema}"]` in an
-override of the preset is the upgrade.
+On an X Subscription, Grok 4.7, Grok 4.6, Grok 4.5 and Composer 2.5 come out of
+the plan's weekly pool, which Grok Build shares with everything else on the
+subscription. Claude, GPT and Gemini are listed as well, but from Premium up
+they bill at API list price, and Plus does not offer them. `grok-4.7` is the
+natural backup: included, and a family neither claude nor codex runs.
+
+It has a real effort flag, so `effort` and the effort schedule reach it, and a
+fallback reads the shared `[loop.effort_schedule]` like any agent. Each model
+takes its own set: `grok-4.7` and `grok-4.6` accept up to `xhigh`, `grok-4.5` up
+to `high`, and `composer-2.5` refuses `--effort` altogether, so it only works
+where no effort reaches it.
+
+There is no native structured output on a subscription, so spar asks for JSON
+in the prompt and parses it back, which is why it makes a better backup than a
+primary. `grok --help` lists `--json-schema`, but under a subscription sign in
+every call with it fails, saying it "does not apply to Cursor-managed
+inference". With an `XAI_API_KEY`, which bills the xAI API instead of the plan,
+adding `["--json-schema", "{schema}"]` in an override of the preset is the
+upgrade.
 
 The cursor preset drives the legacy [Cursor CLI](https://cursor.com/docs/cli),
 for an install still on the Cursor channel, which the rename announcement says

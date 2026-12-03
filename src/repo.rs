@@ -1926,11 +1926,19 @@ fn reconcile_comment_post(
             Some(comment) => Ok(html_url(comment)),
             None => Err(post_error),
         },
-        Err(read_error) => Err(crate::error::SparError::uncertain_write(format!(
-            "could not comment on #{number}. {} The result could not be verified: {}",
-            post_error.reason(),
-            read_error.reason()
-        ))),
+        Err(read_error) => {
+            let post_reason = post_error.reason();
+            // The command line includes the comment body.
+            let post_reason = if post_reason == post_error.first_line() {
+                post_error.last_line()
+            } else {
+                post_reason
+            };
+            Err(crate::error::SparError::uncertain_write(format!(
+                "could not comment on #{number}. {post_reason} The result could not be verified: {}",
+                read_error.reason()
+            )))
+        }
     }
 }
 
@@ -12817,20 +12825,21 @@ mod tests {
 
         let silent = reconcile_comment_post(
             34,
-            "the summary",
-            crate::error::SparError::new("connection lost"),
+            "private review text",
+            crate::error::SparError::new(
+                "command failed (1): gh pr comment 34 --body private review text\n--- stdout ---\n\
+                 https://github.com/o/r/pull/34#issuecomment-7",
+            ),
             Err(crate::error::SparError::new(
                 "command failed (1): gh api --paginate x\n--- stdout ---\n[{\"body\":\"private\"}]",
             )),
         )
         .unwrap_err();
-        assert!(
-            silent
-                .to_string()
-                .ends_with("could not be verified: command failed (1): gh api --paginate x"),
-            "{silent}"
+        assert_eq!(
+            "could not comment on #34. https://github.com/o/r/pull/34#issuecomment-7 The result \
+             could not be verified: command failed (1): gh api --paginate x",
+            silent.to_string()
         );
-        assert!(!silent.to_string().contains("private"), "{silent}");
     }
 
     #[test]

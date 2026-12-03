@@ -1648,6 +1648,7 @@ which is worse than no review at all.
   found    codex      /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
   found    cursor     /Users/you/.local/bin/cursor-agent
   missing  gemini
+  missing  grok
 
 wrote spar.toml
 ```
@@ -1689,7 +1690,7 @@ reasoning.
 
 An agent is a command template plus an output adapter, not a class. Supporting a
 new CLI is a preset file, not a code change. Presets ship for claude, codex,
-cursor, gemini, and aider; any two can be paired, and agent names are
+cursor, gemini, grok, and aider; any two can be paired, and agent names are
 arbitrary.
 
 To wire up something with no preset, declare it inline:
@@ -1807,6 +1808,18 @@ type        = "item.completed"
 "item.type" = "agent_message"
 ```
 
+For one that prints a single JSON object when it is done, name the field. The
+object is read whole, so a CLI that pretty prints it over many lines is fine,
+and an object with `"type": "error"` is reported by its `message` rather than
+dumped:
+
+```toml
+output       = "json"
+message_path = "text"
+```
+
+Without a `message_path`, `json` is the same as `text`: all of stdout.
+
 Binaries are located by walking `SPAR_<NAME>_BIN`, then PATH, then the preset's
 `search_paths`. Nothing is hardcoded, and a miss reports every location tried.
 
@@ -1848,20 +1861,42 @@ fallback under the agent it stands in for, and `SPAR_CODEX_FALLBACK_BIN` points
 it somewhere else. One that is not installed warns at startup and is otherwise
 ignored, because a missing backup should not stop a run whose pair is fine.
 
-The cursor preset drives [Cursor's CLI](https://cursor.com/docs/cli), which is
-installed separately from the editor and serves whichever models your
-subscription carries. It has no structured output flag, so spar asks for JSON in
-the prompt and parses it back, which is why it makes a better backup than a
-primary. It has no effort flag either: effort is a `-low`, `-high` or `-max`
-suffix on the model name, so `effort` in a cursor block does nothing.
+Two presets make good backups because they serve models from a plan rather
+than from one vendor's key: grok and cursor. Cursor was renamed Grok Build on 30
+November 2026, and its CLI is now `grok`, the Grok terminal interface running
+Cursor's agent harness. The grok preset drives that one:
 
-`cursor-agent models` is the source of truth for what `model` accepts. Prefer a
-family neither of your agents already runs, since an uncorrelated backup is the
-whole reason the pair is two models rather than one. Cursor also serves Claude
-and GPT: pointing a fallback at the same family as your *other* agent means
-that when the primary fails you get two of the same model reviewing each other,
-which is what the pair exists to prevent, and the correlation warning does not
-look at fallbacks.
+```bash
+curl -fsSL https://x.ai/cli/unified/install.sh | bash
+grok login          # or set XAI_API_KEY
+grok models         # the source of truth for what `model` accepts
+```
+
+It has a real effort flag, so `effort` and the effort schedule reach it, though
+a model accepts only the levels its own menu lists. Its 2.x docs list no
+structured output flag, so spar asks for JSON in the prompt and parses it back,
+which is why it makes a better backup than a primary. If `grok --help` on your
+install lists `--json-schema`, adding `["--json-schema", "{schema}"]` in an
+override of the preset is the upgrade.
+
+The cursor preset drives the legacy [Cursor CLI](https://cursor.com/docs/cli),
+for an install still on the Cursor channel, which the rename announcement says
+keeps working. It has no structured output flag and no effort flag: effort is a
+`-low`, `-high` or `-max` suffix on the model name, so `effort` in a cursor
+block does nothing, and `cursor-agent models` lists what `model` accepts.
+Grok Build's installer takes over the `agent` name and leaves `cursor-agent`
+alone, which is the name this preset calls. `cursor-agent update --channel grok`
+can move `cursor-agent` to Grok Build too, and when it has, spar says so at
+startup and in `spar doctor`, since the preset is still passing the legacy
+CLI's flags. `cursor-agent update --channel cursor` goes back.
+
+Whichever you use, prefer a family neither of your agents already runs, since
+an uncorrelated backup is the whole reason the pair is two models rather than
+one. Both serve Claude and GPT as well as their own: pointing a fallback at the
+same family as your *other* agent means that when the primary fails you get two
+of the same model reviewing each other, which is what the pair exists to
+prevent, and the correlation warning does not look at fallbacks. They are also
+one vendor now, so `spar init` never suggests one as the other's backup.
 
 Then check your plan covers it, because a model being listed is not the same as
 being callable. A metered one answers until the month's allowance runs out and

@@ -37,8 +37,8 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 #                               # retried, so err long.
 #   search_paths = ["~/.local/bin"]   # extra places to look for the binary
 #   system_via   = "prompt"     # prompt | placeholder. Where the style rules go
-#   message_path = "item.text"  # jsonl only: where the answer lives
-#   [agents.NAME.message_match] # jsonl only: which event carries the answer
+#   message_path = "item.text"  # jsonl and json: where the answer lives
+#   [agents.NAME.message_match] # jsonl and json: which event carries it
 #   [agents.NAME.fallback]      # a stand in for when this CLI cannot answer
 #
 # A fallback is a whole agent, preset and all, and it is not a third opinion. It
@@ -50,6 +50,9 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 #   [agents.codex.fallback]
 #   preset = "cursor"
 #   model  = "kimi-k3-max"
+#
+# Cursor is now Grok Build, and preset = "grok" drives its new CLI. The cursor
+# preset is the legacy Cursor CLI, kept for an install still on that channel.
 #
 # It fires once the primary has spent its own retries, and on a deadline too: a
 # different CLI is a different question. `spar doctor` shows it under the agent
@@ -98,6 +101,14 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 #   [agents.custom.message_match]
 #   type        = "item.completed"
 #   "item.type" = "agent_message"
+#
+# For one that prints a single JSON object at the end, name the field. The
+# object is read whole, so it may be pretty printed over many lines:
+#
+#   output       = "json"
+#   message_path = "text"
+#
+# Without a message_path, json is the same as text: all of stdout.
 
 [loop]
 max_rounds        = 3        # in the custody loop, review rounds ONE invocation

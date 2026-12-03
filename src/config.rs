@@ -25,6 +25,7 @@ pub const BUILTIN_PRESETS: &[(&str, &str)] = &[
     ("codex", include_str!("../presets/codex.toml")),
     ("cursor", include_str!("../presets/cursor.toml")),
     ("gemini", include_str!("../presets/gemini.toml")),
+    ("grok", include_str!("../presets/grok.toml")),
 ];
 
 // ---------------------------------------------------------------------------
@@ -55,7 +56,8 @@ impl CommandPart {
 pub enum OutputMode {
     /// Everything on stdout is the answer.
     Text,
-    /// Same as text; named separately because it reads better in a preset.
+    /// One JSON object. With a `message_path` the answer is that field of it,
+    /// however many lines the object spans; without one, the same as text.
     Json,
     /// An event stream, one JSON object per line.
     Jsonl,
@@ -105,9 +107,11 @@ pub struct AgentSpec {
     #[serde(default = "default_output")]
     pub output: OutputMode,
     /// For `jsonl`: the event fields that identify the agent's own message.
+    /// For `json`, optional: which of several objects holds the answer.
     #[serde(default)]
     pub message_match: BTreeMap<String, String>,
-    /// For `jsonl`: the dotted path to the text inside a matching event.
+    /// For `jsonl`: the dotted path to the text inside a matching event. For
+    /// `json`, optional: the field of the object that holds the answer.
     #[serde(default)]
     pub message_path: Option<String>,
     /// Extra places to look for the binary when it is not on PATH.
@@ -1599,6 +1603,30 @@ model = "gpt-5.6-sol"
         assert_eq!(OutputMode::Jsonl, spec.output);
         assert_eq!(Some("item.text"), spec.message_path.as_deref());
         assert!(!spec.message_match.is_empty());
+    }
+
+    /// Grok Build's json output is one pretty object, so the preset needs the
+    /// field, and its prompt has to be the value of `-p` rather than a stray
+    /// positional the CLI would join onto it.
+    #[test]
+    fn grok_preset_reads_one_field_of_its_json() {
+        let spec = build_spec(
+            "grok",
+            &parse_document("preset = \"grok\"", "test").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(OutputMode::Json, spec.output);
+        assert_eq!(Some("text"), spec.message_path.as_deref());
+        assert_eq!(SystemVia::Placeholder, spec.system_via);
+        let flat: Vec<&String> = spec.command.iter().flat_map(|p| p.args()).collect();
+        let prompt = flat.iter().position(|a| a.as_str() == "{prompt}").unwrap();
+        assert_eq!("-p", flat[prompt - 1].as_str());
+        assert!(flat.iter().any(|a| a.as_str() == "--no-auto-update"));
+        assert!(flat.iter().any(|a| a.as_str() == "{effort}"));
+        assert!(
+            spec.models.is_empty(),
+            "no model ID has been checked against a running grok"
+        );
     }
 
     /// ChatGPT 26.924 moved the bundled CLI from `Resources/codex` to

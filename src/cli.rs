@@ -2519,8 +2519,9 @@ fn cmd_init(out: &Path, force: bool) -> Result<i32> {
          # Commented lines are the other options, each with a working value.\n\
          # Uncomment one to change it.\n\n",
     );
+    let installed: Vec<&str> = found.iter().map(|(name, _, _)| name.as_str()).collect();
     for (name, _, spec) in &chosen {
-        text.push_str(&agent_block(name, spec));
+        text.push_str(&agent_block(name, spec, &installed));
     }
     text.push_str(&settings_block(&chosen[0].0));
 
@@ -2702,7 +2703,32 @@ type Probe = Box<dyn Fn() -> Result<String>>;
 /// model is a file edit. They are hints only: nothing validates against them,
 /// because a stale list that refused a model which actually works would be
 /// worse than no hint at all.
-fn agent_block(name: &str, spec: &config::AgentSpec) -> String {
+/// The stand in `spar init` suggests for one agent, out of the presets that
+/// make good backups.
+///
+/// Grok Build first, being where Cursor's CLI went; the legacy Cursor CLI
+/// next; gemini last. One that is installed wins over one that is not, since a
+/// suggestion that needs an install before it can be uncommented is a weaker
+/// one.
+///
+/// Never the agent's own preset: a CLI that has just refused is not a stand in
+/// for itself. Never cursor and grok for each other either, because since the
+/// rename they are one vendor's harness on one account, and the refusal or the
+/// exhausted quota that took one out is likely to have taken the other.
+fn suggested_fallback(name: &str, installed: &[&str]) -> &'static str {
+    const BACKUPS: [&str; 3] = ["grok", "cursor", "gemini"];
+    const ONE_VENDOR: [&str; 2] = ["grok", "cursor"];
+    let fits = |backup: &str| {
+        backup != name && !(ONE_VENDOR.contains(&name) && ONE_VENDOR.contains(&backup))
+    };
+    let candidates = || BACKUPS.into_iter().filter(|backup| fits(backup));
+    candidates()
+        .find(|backup| installed.contains(backup))
+        .or_else(|| candidates().next())
+        .unwrap_or("gemini")
+}
+
+fn agent_block(name: &str, spec: &config::AgentSpec, installed: &[&str]) -> String {
     let mut out = format!("[agents.{name}]\npreset = \"{name}\"\n");
 
     // Only what the preset has hints for. An option with none used to be
@@ -2745,9 +2771,7 @@ fn agent_block(name: &str, spec: &config::AgentSpec) -> String {
     ));
     out.push_str(&format!("# timeout = {}\n", spec.timeout));
 
-    // Anything but this agent's own preset: a CLI that has just refused is not
-    // a stand in for itself.
-    let backup = if name == "cursor" { "gemini" } else { "cursor" };
+    let backup = suggested_fallback(name, installed);
     out.push('\n');
     out.push_str(&wrap_comment(
         "A stand in for when this CLI refuses, stalls, or runs out of quota. It answers in place \
@@ -2895,6 +2919,15 @@ fn cmd_doctor(config_path: Option<&Path>) -> Result<i32> {
 
     if resolved.len() == cfg.agents.len() {
         if let Some(warning) = agent::correlation_warning(&resolved) {
+            println!("\n  WARNING  {warning}");
+        }
+    }
+
+    for one in resolved
+        .iter()
+        .flat_map(|agent| std::iter::once(agent).chain(agent.fallback()))
+    {
+        if let Some(warning) = agent::switched_cli_warning(one) {
             println!("\n  WARNING  {warning}");
         }
     }
@@ -4247,7 +4280,7 @@ mod agent_block_tests {
     /// uncommenting it passes `...` to the CLI as a real setting.
     #[test]
     fn an_option_with_no_hints_is_left_out_rather_than_guessed_at() {
-        let block = agent_block("cursor", &spec(&["composer-2.5", "auto"], &[]));
+        let block = agent_block("cursor", &spec(&["composer-2.5", "auto"], &[]), &[]);
         assert!(!block.contains("..."), "{block}");
         assert!(!block.contains("effort"), "{block}");
         assert!(block.contains("# model = \"composer-2.5\""), "{block}");
@@ -4257,11 +4290,11 @@ mod agent_block_tests {
     /// setting never mentions one.
     #[test]
     fn only_the_options_that_follow_are_introduced() {
-        let model_only = agent_block("cursor", &spec(&["auto"], &[]));
+        let model_only = agent_block("cursor", &spec(&["auto"], &[]), &[]);
         assert!(model_only.contains("Omit model to use"), "{model_only}");
         assert!(!model_only.contains("Omit effort"), "{model_only}");
 
-        let both = agent_block("claude", &spec(&["fable"], &["high"]));
+        let both = agent_block("claude", &spec(&["fable"], &["high"]), &[]);
         assert!(both.contains("Omit model to use"), "{both}");
         assert!(both.contains("Omit effort to use"), "{both}");
     }
@@ -4270,7 +4303,7 @@ mod agent_block_tests {
     /// which is every preset that has never listed any: gemini and aider.
     #[test]
     fn a_preset_with_no_hints_still_writes_a_usable_block() {
-        let block = agent_block("gemini", &spec(&[], &[]));
+        let block = agent_block("gemini", &spec(&[], &[]), &[]);
         assert!(!block.contains("..."), "{block}");
         assert!(!block.contains("Omit"), "{block}");
         assert!(
@@ -4289,7 +4322,7 @@ mod agent_block_tests {
         let mut spec = spec(&["a"], &[]);
         spec.timeout = 7200;
         assert!(
-            agent_block("custom", &spec).contains("# timeout = 7200"),
+            agent_block("custom", &spec, &[]).contains("# timeout = 7200"),
             "the generator kept its own copy"
         );
     }
@@ -4297,8 +4330,8 @@ mod agent_block_tests {
     /// Alternatives are named, and a single choice is not dressed up as one.
     #[test]
     fn alternatives_are_listed_only_when_there_are_any() {
-        assert!(agent_block("a", &spec(&["one", "two"], &[])).contains("One of: one | two."));
-        let single = agent_block("b", &spec(&["only"], &[]));
+        assert!(agent_block("a", &spec(&["one", "two"], &[]), &[]).contains("One of: one | two."));
+        let single = agent_block("b", &spec(&["only"], &[]), &[]);
         assert!(!single.contains("One of:"), "{single}");
     }
 
@@ -4309,11 +4342,44 @@ mod agent_block_tests {
     fn the_presets_note_is_said_once() {
         let mut spec = spec(&["m1", "m2"], &["e1", "e2"]);
         spec.options_note = Some("Check the current sets with: mytool --help".into());
-        let block = agent_block("mytool", &spec);
+        let block = agent_block("mytool", &spec, &[]);
         assert_eq!(
             1,
             block.matches("Check the current sets").count(),
             "{block}"
         );
+    }
+
+    /// Grok Build is where Cursor's CLI went, so it leads, but a backup that is
+    /// already installed beats one that is not.
+    #[test]
+    fn the_suggested_fallback_prefers_one_that_is_installed() {
+        assert_eq!("grok", suggested_fallback("codex", &["claude", "codex"]));
+        assert_eq!(
+            "grok",
+            suggested_fallback("codex", &["codex", "cursor", "grok"])
+        );
+        assert_eq!("cursor", suggested_fallback("codex", &["codex", "cursor"]));
+        assert_eq!(
+            "gemini",
+            suggested_fallback("claude", &["claude", "gemini"])
+        );
+    }
+
+    /// Since the rename, cursor and grok are one vendor on one account: what
+    /// took one out probably took the other.
+    #[test]
+    fn cursor_and_grok_never_stand_in_for_each_other() {
+        assert_eq!("gemini", suggested_fallback("grok", &["cursor", "grok"]));
+        assert_eq!("gemini", suggested_fallback("cursor", &["cursor", "grok"]));
+        assert_eq!("grok", suggested_fallback("gemini", &["gemini"]));
+    }
+
+    #[test]
+    fn the_block_names_the_suggested_fallback() {
+        let block = agent_block("codex", &spec(&[], &[]), &["codex", "cursor"]);
+        assert!(block.contains("# preset = \"cursor\""), "{block}");
+        let block = agent_block("codex", &spec(&[], &[]), &["codex", "grok"]);
+        assert!(block.contains("# preset = \"grok\""), "{block}");
     }
 }

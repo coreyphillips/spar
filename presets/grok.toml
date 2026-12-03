@@ -1,0 +1,64 @@
+# Grok Build, headless. Cursor was renamed Grok Build on 30 November 2026, and
+# from version 2 its CLI is the Grok terminal interface with Cursor's agent
+# harness underneath. The cursor preset is the legacy Cursor CLI; this is the
+# one that replaces it.
+#
+#   curl -fsSL https://x.ai/cli/unified/install.sh | bash
+#
+# The installer keeps the binary under ~/.grok/bin and links grok, agent and
+# agent-host into ~/.local/bin. It takes `agent` over from the Cursor CLI and
+# leaves an existing `cursor-agent` alone, which is why the cursor preset still
+# reaches the CLI it was written for once this one is installed. Moving an
+# existing Cursor install over with `cursor-agent update --channel grok` is the
+# other way in, and that one can take `cursor-agent` too.
+#
+# Sign in once with `grok login`, using `--device-auth` on a machine with no
+# browser, or set XAI_API_KEY.
+#
+# Models come from your plan, as they did under Cursor: Grok's own, and
+# Anthropic, Google, OpenAI and open models depending on what the plan covers.
+# `grok models` is the source of truth. No IDs are listed below, because none
+# could be checked against a running CLI when this preset was written, and a
+# wrong one written into a fresh config is worse than none.
+#
+# Effort is a flag here, not the suffix on the model name it was under Cursor.
+# A model accepts only the levels its own menu offers, so the hints below are
+# the canonical set rather than a promise for every model.
+#
+# No structured output flag in the 2.x docs, so spar asks for JSON in the
+# prompt and parses it back, as it does for cursor. The open source Grok CLI
+# this grew from has `--json-schema`. If `grok --help` lists it, add
+# ["--json-schema", "{schema}"] to an override of this file: that is the
+# change that would make this a primary rather than a backup.
+command = [
+  "grok",
+  # Headless runs otherwise check for updates in the background, and a CLI
+  # that replaces itself partway through a review is not something to learn
+  # about from a failed call.
+  "--no-auto-update",
+  ["--model", "{model}"],
+  ["--effort", "{effort}"],
+  # Headless, in a throwaway worktree: nothing is going to answer a prompt.
+  # The sandbox is off by default, which is what a call that runs the
+  # project's tests needs. `--sandbox workspace` in an override limits writes
+  # to the worktree, ~/.grok and the temp directory.
+  "--always-approve",
+  # Appended to Grok's own system prompt rather than replacing it.
+  ["--rules", "{system}"],
+  # One object at the end, with the answer in its `text` field. The other
+  # machine format, streaming-json, splits the answer into chunks and ends on
+  # an event with no text in it, so there is no one event to take.
+  "--output-format", "json",
+  "-p", "{prompt}",
+]
+system_via = "placeholder"
+output = "json"
+message_path = "text"
+search_paths = [
+  "~/.local/bin",
+  "~/.grok/bin",
+]
+
+# Hints for `spar init`. Never validated against, only written as comments.
+efforts = ["high", "low", "medium", "xhigh", "max"]
+options_note = "Run 'grok models' for the models your plan covers: Grok's own, and others depending on the plan. Prefer a family neither agent already runs. Effort is a flag here, not a suffix on the model name, and a model accepts only the levels its own menu lists."

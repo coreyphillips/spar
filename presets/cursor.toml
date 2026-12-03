@@ -27,8 +27,9 @@
 #
 # No structured output flag, so spar asks for JSON in the prompt and parses it
 # back out. That is the one thing this preset gives up against codex and claude,
-# and it is why cursor is a better backup than it is a primary. Grok Build has
-# no schema flag in its 2.x docs either, but it does have a real effort flag.
+# and it is why cursor is a better backup than it is a primary. Grok Build makes
+# the same trade on a subscription: `grok --help` lists `--json-schema`, but it
+# refuses it there. It does have a real effort flag.
 command = [
   "cursor-agent", "--print",
   ["--model", "{model}"],

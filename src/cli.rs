@@ -2166,9 +2166,14 @@ fn cmd_post(
             continue;
         }
         // A saved answer names the mentions it judged, and it belongs on its
-        // issue, which `gh pr comment` refuses.
+        // issue, which `gh pr comment` refuses. The comments already there are
+        // read on the checkout's host, where `gh issue comment` posts it, as
+        // `spar answer` does: gh's default host may not hold this repository.
         if !answer::answered_keys(&text).is_empty() {
-            match repo.comment_issue(*number, &text) {
+            let posted = repo
+                .github_host()
+                .and_then(|host| repo.comment_issue_on(*number, &text, Some(host)));
+            match posted {
                 Ok(()) => {
                     log!("posted to #{number}");
                     answer::note_posted(&repo, *number, &text);

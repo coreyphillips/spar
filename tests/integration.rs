@@ -4694,6 +4694,61 @@ fn enterprise_pr_state_is_saved_on_its_own_pull_request() {
     assert!(!calls.contains("pr comment"), "{calls}");
 }
 
+/// Resume stops when the state comment cannot be read. Starting fresh would
+/// let the first save replace that state once the comments read again.
+#[cfg(unix)]
+#[test]
+fn resume_stops_when_the_pr_state_cannot_be_read() {
+    let fx = repo("enterprise-pr-state-read-failure");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "needs review\n", "Add the change");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let saved = serde_json::json!({
+        "version": 2, "checkpoint": 3, "round": 5, "next_actor": "b",
+        "status": "pending", "pr_head": head,
+    });
+    let (config, bin, log) = enterprise_state_fixture(&fx, saved);
+    let real = bin.join("gh-real");
+    std::fs::rename(bin.join("gh"), &real).unwrap();
+    executable(
+        &bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$*" = "api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com" ] && [ ! -e '{once}' ]; then
+  : > '{once}'
+  printf 'HTTP 503\n' >&2
+  exit 1
+fi
+exec '{real}' "$@"
+"#,
+            once = fx.dir.join("failed-once").display(),
+            real = real.display(),
+        ),
+    );
+
+    let (_, out, err) = spar_with_path(
+        &[
+            "resume",
+            "43",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    let said = format!("{out}{err}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(said.contains("PR #43 failed"), "{said}\n{calls}");
+    assert!(!said.contains("starting fresh"), "{said}");
+    assert!(!calls.contains("PATCH"), "{calls}");
+    assert!(!calls.contains("POST"), "{calls}");
+}
+
 /// Cleanup deletes the closed Enterprise pull request's state comment, and
 /// leaves the mirror's alone.
 #[cfg(unix)]

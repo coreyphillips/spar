@@ -1086,7 +1086,7 @@ fn resume_inner(
     }
     let (work_dir, branch) = repo.worktree_for_pr(&pr, &target)?;
     let actual_head = checked_head(repo, &work_dir)?;
-    let saved = repo.read_state_for_head(&pr, &actual_head);
+    let saved = repo.read_state_for_head(&pr, &actual_head)?;
     let saved_actor_known = saved
         .as_ref()
         .map(|state| cfg.has_agent(&state.next_actor))

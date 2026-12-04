@@ -7686,26 +7686,28 @@ impl Repo {
         None
     }
 
+    /// A failed read of the pull request's state comment is an error, not a
+    /// fresh start: the first save would replace that comment.
     pub(crate) fn read_state_for_head(
         &self,
         pr: &PrView,
         actual_head: &str,
-    ) -> Option<PersistedState> {
+    ) -> Result<Option<PersistedState>> {
         let local = self
             .state_store
             .writes_local()
             .then(|| self.read_local_state(pr.number))
             .flatten();
-        let remote = self
-            .state_store
-            .writes_pr()
-            .then(|| self.read_pr_state(pr))
-            .flatten();
+        let remote = if self.state_store.writes_pr() {
+            self.try_read_pr_state(pr.number, &pr.url)?
+        } else {
+            None
+        };
         let candidates: Vec<PersistedState> = [local, remote].into_iter().flatten().collect();
         if let Some(checkpoint) = candidates.iter().map(|state| state.checkpoint).max() {
             self.remember_checkpoint(pr.number, checkpoint);
         }
-        choose_state_for_head(candidates, actual_head)
+        Ok(choose_state_for_head(candidates, actual_head))
     }
 
     fn read_pr_state(&self, pr: &PrView) -> Option<PersistedState> {

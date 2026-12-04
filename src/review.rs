@@ -3434,7 +3434,10 @@ fn file_issue(
                      comment",
                     existing.number
                 );
-                repo.comment_issue_on(existing.number, &issue_body, host)?;
+                match host {
+                    Some(host) => repo.comment_issue_on(existing.number, &issue_body, host)?,
+                    None => repo.comment_issue(existing.number, &issue_body)?,
+                }
                 return Ok(Filed::AddedTo(existing.number, existing.url));
             }
             logdim!(

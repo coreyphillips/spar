@@ -751,7 +751,7 @@ fn inner(
                 Err(e) => logdim!("{why}, nothing posted, and could not save it: {e}"),
             }
         } else {
-            match repo.comment_issue_on(number, text, Some(host)) {
+            match repo.comment_issue_on(number, text, host) {
                 Ok(()) => {
                     answered = true;
                     log!("#{number}: answered {} question(s)", posted.len());

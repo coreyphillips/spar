@@ -6555,33 +6555,31 @@ impl Repo {
 
     /// Comment on a pull request, and say where the comment is when GitHub
     /// did. An identical comment already there is this one.
+    ///
+    /// The comments already there are read on this checkout's host, where
+    /// `gh pr comment` posts. gh's default host can hold a different pull
+    /// request with the same owner, name and number, and nothing is posted
+    /// when the checkout's host cannot be told.
     pub fn comment_pr(&self, number: i64, body: &str) -> Result<Option<String>> {
-        self.comment_pr_on(number, body, None)
+        let host = self.record_failed_write(self.github_host())?;
+        self.comment_pr_on(number, body, host)
     }
 
     /// `comment_pr`, reading the comments already there from `host`, the
     /// pull request's own. `gh pr comment` posts to the remote's host either
     /// way.
-    pub fn comment_pr_on(
-        &self,
-        number: i64,
-        body: &str,
-        host: Option<&str>,
-    ) -> Result<Option<String>> {
+    pub fn comment_pr_on(&self, number: i64, body: &str, host: &str) -> Result<Option<String>> {
         let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.issue_comments_on(number, host))?;
+        let comments = self.record_failed_write(self.issue_comments(number, host))?;
         if let Some(comment) = exact_comment(&comments, &body) {
             return Ok(html_url(comment));
         }
         let posted = self.gh(&["pr", "comment", &number.to_string(), "--body", &body]);
         let result = match posted {
             Ok(stdout) => Ok(printed_url(&stdout)),
-            Err(post_error) => reconcile_comment_post(
-                number,
-                &body,
-                post_error,
-                self.issue_comments_on(number, host),
-            ),
+            Err(post_error) => {
+                reconcile_comment_post(number, &body, post_error, self.issue_comments(number, host))
+            }
         };
         self.record_write(result)
     }
@@ -6781,28 +6779,28 @@ impl Repo {
         }
     }
 
+    /// Comment on an issue, reading the comments already there on this
+    /// checkout's host as `comment_pr` does.
     pub fn comment_issue(&self, number: i64, body: &str) -> Result<()> {
-        self.comment_issue_on(number, body, None)
+        let host = self.record_failed_write(self.github_host())?;
+        self.comment_issue_on(number, body, host)
     }
 
     /// `comment_issue`, reading the comments already there from `host`, as
     /// `comment_pr_on` does.
-    pub fn comment_issue_on(&self, number: i64, body: &str, host: Option<&str>) -> Result<()> {
+    pub fn comment_issue_on(&self, number: i64, body: &str, host: &str) -> Result<()> {
         let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.issue_comments_on(number, host))?;
+        let comments = self.record_failed_write(self.issue_comments(number, host))?;
         if exact_comment(&comments, &body).is_some() {
             return Ok(());
         }
         let posted = self.gh(&["issue", "comment", &number.to_string(), "--body", &body]);
         let result = match posted {
             Ok(_) => Ok(()),
-            Err(post_error) => reconcile_comment_post(
-                number,
-                &body,
-                post_error,
-                self.issue_comments_on(number, host),
-            )
-            .map(|_| ()),
+            Err(post_error) => {
+                reconcile_comment_post(number, &body, post_error, self.issue_comments(number, host))
+                    .map(|_| ())
+            }
         };
         self.record_write(result)
     }
@@ -7807,7 +7805,7 @@ impl Repo {
 
     /// `try_issue_comments` asked of `host`, or of gh's default host for
     /// `None`.
-    pub fn issue_comments_on(&self, number: i64, host: Option<&str>) -> Result<Vec<Value>> {
+    fn issue_comments_on(&self, number: i64, host: Option<&str>) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments");
         let args = [&["api", "--paginate", path.as_str()], &on_host(host)[..]].concat();
         try_parse_comment_pages(&self.gh(&args)?)

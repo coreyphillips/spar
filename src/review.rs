@@ -985,6 +985,7 @@ fn implement_and_review(
         branch: branch.to_string(),
         target,
         pr_number: pr.number,
+        pr_url: pr.url.clone(),
         context: context_block(number, &issue.url, &body, &description),
         label: format!("#{number}"),
         subject: number,
@@ -1170,6 +1171,7 @@ fn resume_inner(
         branch,
         target,
         pr_number,
+        pr_url: pr.url.clone(),
         context: crate::review_only::context_with(cfg, &pr, issue),
         label: format!("PR #{pr_number}"),
         subject,
@@ -1219,6 +1221,8 @@ struct LoopCtx {
     /// fork, which is where spar opens a pull request origin refused.
     target: PushTarget,
     pr_number: i64,
+    /// The pull request's address, which says where its state comment is.
+    pr_url: String,
     label: String,
     subject: i64,
     title: String,
@@ -1279,7 +1283,7 @@ fn review_loop(
     let mut published_head = checked_head(repo, &ctx.work_dir)?;
     persist(
         repo,
-        ctx.pr_number,
+        ctx,
         state,
         ledger,
         &open_findings,
@@ -1397,7 +1401,7 @@ fn review_loop(
             );
             persist(
                 repo,
-                ctx.pr_number,
+                ctx,
                 state,
                 ledger,
                 &open_findings,
@@ -1427,7 +1431,7 @@ fn review_loop(
         // can fail. A confirmed blocker must survive those failures.
         persist(
             repo,
-            ctx.pr_number,
+            ctx,
             state,
             ledger,
             &open_findings,
@@ -1646,7 +1650,7 @@ fn review_loop(
         holder = next_reviewer(cfg, &holder, editor.as_deref());
         persist(
             repo,
-            ctx.pr_number,
+            ctx,
             state,
             ledger,
             &open_findings,
@@ -1762,7 +1766,7 @@ fn close_out(
             post_outcome(repo, ctx.pr_number, state, ledger, ending);
             persist(
                 repo,
-                ctx.pr_number,
+                ctx,
                 state,
                 ledger,
                 open_findings,
@@ -1886,7 +1890,7 @@ fn close_out(
         post_unread_outcome(repo, ctx.pr_number, state, ledger, open_findings);
         persist(
             repo,
-            ctx.pr_number,
+            ctx,
             state,
             ledger,
             open_findings,
@@ -1909,7 +1913,7 @@ fn close_out(
             post_unread_outcome(repo, ctx.pr_number, state, ledger, open_findings);
             persist(
                 repo,
-                ctx.pr_number,
+                ctx,
                 state,
                 ledger,
                 open_findings,
@@ -1942,7 +1946,7 @@ fn close_out(
         );
         persist(
             repo,
-            ctx.pr_number,
+            ctx,
             state,
             ledger,
             open_findings,
@@ -1970,7 +1974,7 @@ fn close_out(
     );
     persist(
         repo,
-        ctx.pr_number,
+        ctx,
         state,
         ledger,
         open_findings,
@@ -2070,16 +2074,7 @@ fn approve(
         )?;
     }
     state.status = Status::Approved;
-    persist(
-        repo,
-        ctx.pr_number,
-        state,
-        ledger,
-        &[],
-        published_head,
-        round,
-        holder,
-    )?;
+    persist(repo, ctx, state, ledger, &[], published_head, round, holder)?;
     let live_head = repo.pr_head_oid(ctx.pr_number)?;
     ensure_reviewed_head(ctx.pr_number, published_head, &live_head)?;
     // A tick says the work landed, so only a merge spar performs earns one.
@@ -2253,7 +2248,7 @@ fn exhausted_note(start_round: u32, last_round: u32) -> String {
 #[allow(clippy::too_many_arguments)]
 fn persist(
     repo: &Repo,
-    pr_number: i64,
+    ctx: &LoopCtx,
     state: &IssueRun,
     ledger: &Ledger,
     open_findings: &[Finding],
@@ -2274,7 +2269,7 @@ fn persist(
         disputes: state.disputes.clone(),
         noted: state.noted.clone(),
     };
-    repo.write_state(pr_number, &payload)
+    repo.write_state(ctx.pr_number, &ctx.pr_url, &payload)
 }
 
 // ---------------------------------------------------------------------------

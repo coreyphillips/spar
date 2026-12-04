@@ -39,7 +39,7 @@ use crate::model::{
     Implementation, Issue, IssueRun, ItemKind, PrRow, PrView, SplitCheck, SplitPart, SplitProposal,
     SplitScreen, SplitScreenDoc, Status,
 };
-use crate::repo::{PushTarget, Repo, SplitPushError, WorktreeCheckpoint};
+use crate::repo::{pr_home, PushTarget, Repo, SplitPushError, WorktreeCheckpoint};
 use crate::style::{self, Style};
 use crate::template::fill;
 use crate::{bail, log, logdim, logwarn, schema, spar_err};
@@ -799,7 +799,7 @@ fn pr_inner(
     state.pr = Some(pr.url.clone());
 
     if !mode.again {
-        match prior_split(repo, number)? {
+        match prior_split(repo, &pr)? {
             PriorSplit::None => {}
             PriorSplit::Recorded => {
                 log!("PR #{number} already has parts spar made. --again splits it again.");
@@ -1839,8 +1839,20 @@ enum PriorSplit {
 /// An error rather than `None` when either source cannot be read. These checks
 /// are the only thing standing between a rerun and a second set of branches and
 /// pull requests, and a failed read is not evidence that the first set is gone.
-fn prior_split(repo: &Repo, number: i64) -> Result<PriorSplit> {
-    let comments = repo.try_issue_comments(number).map_err(|e| {
+///
+/// The comments are read from the host and repository in the pull request's
+/// own address. gh's default host can lack the repository, or hold a different
+/// pull request with the same owner, name and number.
+fn prior_split(repo: &Repo, pr: &PrView) -> Result<PriorSplit> {
+    let number = pr.number;
+    let home = pr_home(&pr.url, number).ok_or_else(|| {
+        spar_err!(
+            "could not tell which repository holds PR #{number} from its address {:?}, so \
+             whether it has already been split is unknown",
+            pr.url
+        )
+    })?;
+    let comments = repo.issue_comments_at(number, &home).map_err(|e| {
         spar_err!(
             "could not read the comments on #{number}, so whether it has already been split is \
              unknown: {}",

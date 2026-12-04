@@ -8124,6 +8124,168 @@ fn post_counts_a_failed_enterprise_review_found_on_that_host() {
     assert_eq!(2, enterprise_comment_reads(&calls), "{calls:#?}");
 }
 
+/// The reproduction from #320: open Enterprise pull request #43, with
+/// github.com as gh's default host. On Enterprise #43 has no comments, a split
+/// marker with `SPAR_FAKE_SPLIT=1`, or cannot be read with
+/// `SPAR_FAKE_COMMENTS_FAIL=1`. Its namesake on github.com is a 404, or carries
+/// a split marker with `SPAR_FAKE_MIRROR=1`.
+#[cfg(unix)]
+const ENTERPRISE_SPLIT_GH: &str = r##"set -eu
+printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "api repos/{owner}/{repo}/issues/43 --jq "*" --hostname ghe.example.com") printf 'pr\n' ;;
+  "pr view 43 --json "*) printf '%s\n' '{"number":43,"url":"https://ghe.example.com/example/project/pull/43","title":"Two changes","body":"","headRefName":"feature-43","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}' ;;
+  "api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com")
+    if [ "${SPAR_FAKE_COMMENTS_FAIL:-}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
+    if [ "${SPAR_FAKE_SPLIT:-}" = 1 ]; then
+      printf '%s\n' '[{"body":"Split into parts.\n\n<!-- spar:split -->"}]'
+    else
+      printf '[]\n'
+    fi ;;
+  *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+  "api --paginate repos/{owner}/{repo}/issues/43/comments")
+    if [ "${SPAR_FAKE_MIRROR:-}" = 1 ]; then
+      printf '%s\n' '[{"body":"Split into parts.\n\n<!-- spar:split -->"}]'
+    else
+      printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1
+    fi ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"##;
+
+/// `spar split 43 --dry-run` against `ENTERPRISE_SPLIT_GH`, on a head that
+/// adds two files and a pair that proposes one part for each: whether it
+/// succeeded, everything it printed, and the gh calls it made.
+#[cfg(unix)]
+fn split_enterprise_pr(tag: &str, env: &[(&str, &str)]) -> (bool, String, Vec<String>) {
+    let fx = repo(tag);
+    git(&fx.work, &["checkout", "-q", "-b", "feature-43"]);
+    commit(&fx.work, "first.txt", "first\n", "first change");
+    commit(&fx.work, "second.txt", "second\n", "second change");
+    git(
+        &fx.work,
+        &["push", "-q", "origin", "HEAD:refs/pull/43/head"],
+    );
+    git(&fx.work, &["checkout", "-q", "main"]);
+
+    let proposal = r#"{"should_split":true,"reason":"Two separate changes","stacked":false,"parts":[{"title":"First change","body":"Adds first.txt","files":["first.txt"]},{"title":"Second change","body":"Adds second.txt","files":["second.txt"]}]}"#;
+    let check = r#"{"accept":true,"stacked":false,"strike":[],"reasoning":"They are separate"}"#;
+    let (config, path) = fake_commands(&fx, proposal, ENTERPRISE_SPLIT_GH);
+    let check_command = fx.dir.join("fake-bin").join("check");
+    executable(
+        &check_command,
+        &format!("#!/bin/sh\nprintf '%s\\n' '{check}'\n"),
+    );
+    let propose_command =
+        serde_json::to_string(fx.dir.join("fake-bin").join("screen").to_str().unwrap()).unwrap();
+    let check_command = serde_json::to_string(check_command.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{propose_command}]\n\n[agents.b]\ncommand = [{check_command}]\n"
+        ),
+    )
+    .unwrap();
+    let log = fx.dir.join("gh.log");
+    let mut vars = vec![
+        ("PATH", path.as_str()),
+        ("SPAR_FAKE_GH_LOG", log.to_str().unwrap()),
+    ];
+    vars.extend_from_slice(env);
+
+    let (ok, out, err) = spar_with_env(
+        &[
+            "split",
+            "43",
+            "--dry-run",
+            "--repo",
+            fx.work.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ],
+        &fx.work,
+        &vars,
+    );
+    let calls = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (ok, format!("{out}\n{err}"), calls)
+}
+
+/// Asserts the split check read #43's comments once, from the repository and
+/// host in the pull request's address.
+#[cfg(unix)]
+fn split_marker_read_on_enterprise(calls: &[String]) {
+    let reads: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.contains("issues/43/comments"))
+        .collect();
+    assert_eq!(
+        vec!["api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com"],
+        reads,
+        "{calls:#?}"
+    );
+}
+
+/// A public 404 used to stop the split before anything was proposed.
+#[test]
+#[cfg(unix)]
+fn an_enterprise_pr_split_reads_prior_splits_on_its_own_host() {
+    let (ok, out, calls) = split_enterprise_pr("splitghe", &[]);
+
+    assert!(ok, "{out}\n{calls:#?}");
+    assert!(out.contains("dry run: 2 part(s) proposed"), "{out}");
+    assert!(!out.contains("HTTP 404"), "{out}");
+    split_marker_read_on_enterprise(&calls);
+}
+
+/// A split marker on a public mirror with the same name and number is another
+/// pull request's.
+#[test]
+#[cfg(unix)]
+fn an_enterprise_pr_split_ignores_a_mirrors_split_marker() {
+    let (ok, out, calls) = split_enterprise_pr("splitghemirror", &[("SPAR_FAKE_MIRROR", "1")]);
+
+    assert!(ok, "{out}\n{calls:#?}");
+    assert!(out.contains("dry run: 2 part(s) proposed"), "{out}");
+    assert!(!out.contains("already split"), "{out}");
+    split_marker_read_on_enterprise(&calls);
+}
+
+#[test]
+#[cfg(unix)]
+fn an_enterprise_pr_split_stops_at_its_own_split_marker() {
+    let (ok, out, calls) = split_enterprise_pr("splitghedone", &[("SPAR_FAKE_SPLIT", "1")]);
+
+    assert!(ok, "{out}\n{calls:#?}");
+    assert!(out.contains("already split"), "{out}");
+    assert!(!out.contains("part(s) proposed"), "{out}");
+    split_marker_read_on_enterprise(&calls);
+}
+
+/// Unreadable comments on Enterprise stop the split, even with a readable
+/// mirror on the default host.
+#[test]
+#[cfg(unix)]
+fn an_enterprise_pr_split_stops_when_its_comments_cannot_be_read() {
+    let (ok, out, calls) = split_enterprise_pr(
+        "splitghefails",
+        &[("SPAR_FAKE_COMMENTS_FAIL", "1"), ("SPAR_FAKE_MIRROR", "1")],
+    );
+
+    assert!(!ok, "{out}\n{calls:#?}");
+    assert!(
+        out.contains("could not read the comments on #43, so whether it has already been split"),
+        "{out}"
+    );
+    assert!(out.contains("HTTP 502: Bad Gateway"), "{out}");
+    assert!(!out.contains("already split"), "{out}");
+    assert!(!out.contains("part(s) proposed"), "{out}");
+    split_marker_read_on_enterprise(&calls);
+}
+
 /// The reviews API call that submits `event` on `commit`, as the fake gh logs
 /// it, up to where the body begins. The commit is the point: a review that
 /// names none is attached to whatever the head is when it arrives.

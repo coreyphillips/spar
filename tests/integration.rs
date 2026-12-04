@@ -1861,6 +1861,7 @@ fn state_round_trips_through_the_local_store() {
         pr_head: "abc123".into(),
         ledger,
         filed: vec!["https://example.invalid/1".into()],
+        upstream: Vec::new(),
         open_findings: vec![Finding {
             severity: Severity::Blocking,
             title: "Unchecked error".into(),
@@ -1918,6 +1919,7 @@ fn a_state_checkpoint_failure_is_reported() {
         pr_head: "abc123".into(),
         ledger: Ledger::new(),
         filed: vec![],
+        upstream: Vec::new(),
         open_findings: vec![],
         disputes: vec![],
         noted: vec![],
@@ -10307,6 +10309,143 @@ fn a_dry_run_after_the_merge_records_nothing_and_keeps_a_queue() {
     let saved = std::fs::read_to_string(&draft).unwrap();
     assert!(saved.contains("## Retry loop never terminates"), "{saved}");
     assert!(out.contains("spar followup --file"), "{out}");
+}
+
+/// Both reviewers trace one defect into a dependency's own code, hosted at
+/// `repository`.
+fn upstream_review(repository: &str) -> String {
+    format!(
+        r#"{{"verdict":"changes_requested","next_action":"hand_back","summary":"one defect","findings":[{{"severity":"blocking","title":"Header parser drops the last header","detail":"the parser stops one line early","file":"src/net.rs:88","in_scope":false,"problem":"`parse_headers` returns before the final line, as #3 also saw.","reproduction":"1. Parse two headers.","impact":"Requests lose a header.","expected":"Every header is kept.","upstream":{{"package":"headerlib","repository":"{repository}","version":"2.1.0"}}}}]}}"#
+    )
+}
+
+/// `merged_gh`, in a checkout of example/project, answering for a sibling
+/// project example/widget: whether you can push there, from
+/// `$SPAR_FAKE_PUSH`, an empty search, and the issue it files.
+fn upstream_gh(m: &Merged) -> String {
+    merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge).replace(
+        "  *) printf 'unexpected gh call",
+        r#"  "repo view") printf '%s\n' 'example/project' ;;
+  "api repos/example/widget") printf '%s\n' "${SPAR_FAKE_PUSH:-true}" ;;
+  "issue list") printf '%s\n' '[]' ;;
+  "issue create") printf '%s\n' 'https://github.com/example/widget/issues/12' ;;
+  *) printf 'unexpected gh call"#,
+    )
+}
+
+/// A defect in a dependency somebody else maintains is not filed on their
+/// tracker, and not queued as this repository's follow-up either. It is noted
+/// with what anyone reporting it needs and why it was not filed.
+#[test]
+#[cfg(unix)]
+fn a_defect_in_a_stranger_s_dependency_is_noted_for_upstream() {
+    let fx = repo("upstreamnote");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        &upstream_review("git+https://github.com/stranger/headerlib.git"),
+        &upstream_gh(&m),
+        &[],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    assert!(!log.contains("api repos/stranger"), "{log}");
+    assert!(!fx.work.join(".spar").join("followups.md").exists());
+    let notes = std::fs::read_to_string(fx.work.join(".spar").join("upstream.md")).unwrap();
+    for line in [
+        "## headerlib: Header parser drops the last header",
+        "Dependency: `headerlib` 2.1.0",
+        "Repository: https://github.com/stranger/headerlib",
+        "Not filed there: stranger/headerlib is not under this repository's owner",
+        "## Problem",
+        "Found reviewing #5 after it merged",
+    ] {
+        assert!(notes.contains(line), "{line}\n{notes}");
+    }
+    assert!(
+        out.contains("upstream note: headerlib: Header parser drops the last header"),
+        "{out}"
+    );
+    let record = merged_record(&fx, 5).expect("a record of the review");
+    assert_eq!(
+        "note: headerlib: Header parser drops the last header",
+        record["recorded"][0].as_str().unwrap()
+    );
+}
+
+/// A project under this repository's owner that you can push to gets the
+/// issue on its own tracker, with this repository named in every reference,
+/// since a bare #5 there is that project's #5.
+#[test]
+#[cfg(unix)]
+fn a_defect_in_a_sibling_project_is_filed_on_its_tracker() {
+    let fx = repo("upstreamfile");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        &upstream_review("https://github.com/example/widget"),
+        &upstream_gh(&m),
+        &[],
+    );
+
+    assert!(ok, "{out}\n{log}");
+    assert!(
+        log.contains("api repos/example/widget --hostname github.com --jq .permissions.push"),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "issue create --repo github.com/example/widget --title Header parser drops the last \
+             header --body"
+        ),
+        "{log}"
+    );
+    for said in [
+        "as example/project#3 also saw",
+        "Seen with version 2.1.0.",
+        "Found reviewing example/project#5 after it merged",
+    ] {
+        assert!(log.contains(said), "{said}\n{log}");
+    }
+    assert!(!log.contains("reviewing #5"), "{log}");
+    assert!(!log.contains("issue create --title"), "{log}");
+    assert!(!fx.work.join(".spar").join("followups.md").exists());
+    assert!(!fx.work.join(".spar").join("upstream.md").exists());
+    assert!(
+        out.contains("upstream https://github.com/example/widget/issues/12"),
+        "{out}"
+    );
+}
+
+/// The owner rule asks GitHub first. A sibling you cannot push to, which is
+/// every sibling on an organisation you only contribute to, is noted rather
+/// than filed on.
+#[test]
+#[cfg(unix)]
+fn a_sibling_project_you_cannot_push_to_is_noted_rather_than_filed_on() {
+    let fx = repo("upstreamnopush");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        &upstream_review("https://github.com/example/widget"),
+        &upstream_gh(&m),
+        &[("SPAR_FAKE_PUSH", "false")],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    let notes = std::fs::read_to_string(fx.work.join(".spar").join("upstream.md")).unwrap();
+    assert!(
+        notes.contains("GitHub did not say you can push to it"),
+        "{notes}"
+    );
 }
 
 /// Two reviewers that find nothing leave a clean result, a record, and no

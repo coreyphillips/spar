@@ -314,7 +314,14 @@ fn run_phases(
 
     let reviews = concurrently(agents, |a| {
         let effort = a.effort(cfg, Call::Review(1)).about(pr.number);
-        a.review_alongside::<Review>(base_ref, &prompt, &schema::review(), work_dir, &effort)
+        a.review_alongside::<Review>(
+            base_ref,
+            &prompt,
+            // Posted rather than recorded, so nothing would act on it.
+            &schema::without_upstream(schema::review()),
+            work_dir,
+            &effort,
+        )
     });
 
     let mut by_agent: Vec<(String, Vec<Finding>)> = Vec::new();

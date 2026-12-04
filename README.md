@@ -132,6 +132,9 @@ For something persistent rather than per invocation, these live in `spar.toml`:
 [loop]
 followups   = "local"   # the default. Records to .spar/followups.md, never the
                         # tracker. "none" drops them entirely.
+upstream    = "local"   # notes a defect in a dependency's own code in
+                        # .spar/upstream.md rather than filing it on that
+                        # project's tracker, even one you maintain.
 
 [style]
 pr_comments = "none"    # never comment on a pull request, in any mode.
@@ -847,6 +850,50 @@ mentions. A finding whose text matches an issue somebody already closed is filed
 again with a reference to it, since a defect that was fixed and has come back is
 the finding most worth keeping. Whichever way it goes, the log names the issue
 that absorbed it.
+
+## Defects in a dependency
+
+Sometimes the bug is not in this repository at all. A reviewer that traces a
+finding into a dependency's own code, or an implementor that hits one while
+doing the work, says which dependency: the package, where its source lives as
+its own manifest says, and the version in use. That defect belongs on the
+dependency's tracker, since a change here can only work around it, so it does
+not go to this repository's tracker or to `.spar/followups.md`.
+
+```toml
+[loop]
+upstream   = "issues"           # the default
+maintained = ["acme/*", "friend/parser"]
+```
+
+Where it goes depends on who maintains the dependency:
+
+- **A project you maintain** gets an issue on its own tracker. That is any
+  project `maintained` lists, as `owner/name` or `owner/*`, and any project
+  under this repository's owner that GitHub says you can push to. Before
+  filing, spar searches that tracker the way it searches this one, and an open
+  issue that already covers it is left alone.
+- **Anything else** is noted in `.spar/upstream.md`: the dependency, its
+  repository, why spar did not file there, and the report ready to paste into
+  that project's tracker yourself. Nothing reads the file back, because
+  whether to report something to a stranger's project is your call.
+
+The push check is what keeps the owner rule safe. On a checkout of a large
+organisation's repository you only contribute to, every sibling project shares
+the owner, and none of them is yours to file on. GitHub saying you cannot push
+there means a note instead.
+
+An issue filed on another project names this repository in every reference, so
+"found while working on #42" reads `owner/name#42` there and links back here
+rather than to that project's own #42. `upstream = "local"` notes every one and
+files on no other tracker, `upstream = "off"` treats a dependency's defect like
+any other follow-up, and `followups = "none"` drops these too. They count
+against `max_followups` like everything else a run records, and the run's
+report lists each one under `upstream`, apart from what it filed here.
+
+A reviewer's finding still says what it means for the pull request in front of
+it. One this change has to work around is in scope and gates the merge as
+usual, and it is recorded with the dependency as well.
 
 ## Working a tracking issue's checklist
 

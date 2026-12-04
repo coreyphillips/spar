@@ -1087,6 +1087,14 @@ fn resume_inner(
     let (work_dir, branch) = repo.worktree_for_pr(&pr, &target)?;
     let actual_head = checked_head(repo, &work_dir)?;
     let saved = repo.read_state_for_head(&pr, &actual_head)?;
+    // Starting fresh would hand the head to the default reviewer, who may be
+    // the agent that wrote it, where the old file named somebody else.
+    if saved.is_none() && holder_override.is_none() && repo.has_unscoped_state(pr_number) {
+        return Err(spar_err!(
+            "PR #{pr_number} has only a .spar/state/pr-{pr_number}.json from an older spar, \
+             which is no longer read; resume with --next <agent> to choose who reviews this head"
+        ));
+    }
     let saved_actor_known = saved
         .as_ref()
         .map(|state| cfg.has_agent(&state.next_actor))
@@ -2106,7 +2114,7 @@ fn approve(
         )?;
         repo.merge_pr_at_head(ctx.pr_number, published_head, released)?;
         state.status = Status::Merged;
-        repo.clear_state(ctx.pr_number); // nothing left to resume
+        repo.clear_state(ctx.pr_number, &ctx.pr_url); // nothing left to resume
         log!("{}: merged", ctx.label);
         let some_met = state.criteria.iter().any(|c| c.status == Some(Mark::Met));
         if state.ticks_criteria && ctx.subject != ctx.pr_number && some_met {

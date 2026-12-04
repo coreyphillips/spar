@@ -796,7 +796,7 @@ pub struct Facts {
     /// A review record the author has seen.
     pub has_posted_record: bool,
     pub recheck_capped: bool,
-    /// The custody loop's `pr-N.json`.
+    /// The custody loop's resume state for this pull request.
     pub has_custody_state: bool,
     pub below_floor: bool,
     /// For an issue: its open pull request, when spar reviewed that.
@@ -1457,7 +1457,9 @@ fn facts(
                     && record
                         .as_ref()
                         .is_some_and(|r| r.rechecks >= cfg.listen.max_rechecks),
-                has_custody_state: repo.state_path(number).exists(),
+                has_custody_state: repo
+                    .state_path(number, &row.url)
+                    .is_ok_and(|path| path.exists()),
                 below_floor,
                 linked_pr_with_record: None,
                 review_pending: pending,

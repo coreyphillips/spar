@@ -1831,6 +1831,8 @@ fn the_followup_cap_drops_rather_than_fails() {
     assert!(!repo.followups_path().exists());
 }
 
+const PR_7: &str = "https://github.com/example/project/pull/7";
+
 #[test]
 fn state_round_trips_through_the_local_store() {
     use spar::model::{Dispute, Finding, Ledger, LedgerEntry, PersistedState, Severity, Status};
@@ -1878,10 +1880,9 @@ fn state_round_trips_through_the_local_store() {
             ..Finding::default()
         }],
     };
-    repo.write_state(7, "https://github.com/example/project/pull/7", &state)
-        .unwrap();
+    repo.write_state(7, PR_7, &state).unwrap();
 
-    let text = std::fs::read_to_string(repo.state_path(7)).unwrap();
+    let text = std::fs::read_to_string(repo.state_path(7, PR_7).unwrap()).unwrap();
     let back: PersistedState = serde_json::from_str(&text).unwrap();
     assert_eq!(2, back.round);
     assert_eq!("b", back.next_actor);
@@ -1895,8 +1896,8 @@ fn state_round_trips_through_the_local_store() {
     assert_eq!("src/net.rs", back.disputes[0].file);
     assert_eq!("Timeout is fixed", back.noted[0].title);
 
-    repo.clear_state(7);
-    assert!(!repo.state_path(7).exists());
+    repo.clear_state(7, PR_7);
+    assert!(!repo.state_path(7, PR_7).unwrap().exists());
 }
 
 #[test]
@@ -1930,7 +1931,9 @@ fn a_state_checkpoint_failure_is_reported() {
 #[test]
 fn clearing_state_that_was_never_written_is_not_an_error() {
     let fx = repo("clearstate");
-    Repo::open(&fx.work, &cfg()).unwrap().clear_state(1234);
+    Repo::open(&fx.work, &cfg())
+        .unwrap()
+        .clear_state(1234, "https://github.com/example/project/pull/1234");
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,7 +2034,7 @@ if [ "$1" = "api" ]; then
     exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-    printf '%s\n' '{"number":42,"url":"https://example.invalid/pr/42","title":"Test PR","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
+    printf '%s\n' '{"number":42,"url":"https://example.invalid/example/project/pull/42","title":"Test PR","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
     exit 0
 fi
 printf '[]\n'
@@ -2079,7 +2082,9 @@ fn run_failed_edit(fx: &Fixture, bin: &Path, config: &Path) -> String {
 
 #[cfg(unix)]
 fn saved_state(fx: &Fixture) -> spar::model::PersistedState {
-    let path = fx.work.join(".spar/state/pr-42.json");
+    let path = fx
+        .work
+        .join(".spar/state/pr-42@example.invalid+example+project.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -2105,7 +2110,7 @@ exit 1
 "#;
     let reviewer = r#"#!/bin/sh
 common=$(git rev-parse --git-common-dir)
-state="$common/../.spar/state/pr-42.json"
+state="$common/../.spar/state/pr-42@example.invalid+example+project.json"
 head=$(git rev-parse HEAD)
 grep -q '"version": 2' "$state" || exit 20
 grep -q "\"pr_head\": \"$head\"" "$state" || exit 21
@@ -2117,7 +2122,9 @@ printf 'observed\n' > "$common/../.spar/state/legacy-review-observed"
 exit 1
 "#;
     let (fx, bin, config, head) = failed_edit_fixture("legacy-state-migration", author, reviewer);
-    let state_path = fx.work.join(".spar/state/pr-42.json");
+    let state_path = fx
+        .work
+        .join(".spar/state/pr-42@example.invalid+example+project.json");
     std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
     let legacy = serde_json::json!({
         "version": 1,
@@ -2762,7 +2769,7 @@ printf '%s\n' "$*" >> DIR/gh.log
 case "$1 $2" in
   "api "*) printf 'pr\n' ;;
   "pr view")
-    printf '%s\n' '{"number":42,"url":"https://example.invalid/pr/42","title":"Test PR","headRefName":"feature","headRefOid":"HEAD_OID","baseRefName":"release/current","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
+    printf '%s\n' '{"number":42,"url":"https://example.invalid/example/project/pull/42","title":"Test PR","headRefName":"feature","headRefOid":"HEAD_OID","baseRefName":"release/current","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}'
     ;;
   *) printf '[]\n' ;;
 esac
@@ -4327,12 +4334,15 @@ fn a_checkin_watermark_round_trips_and_prunes_with_the_rest() {
     // It lives beside the resume state so housekeeping reaches it, and it is
     // named apart so `review::persist` cannot overwrite a map it knows nothing
     // about.
+    let resume = repo
+        .state_path(108, "https://github.com/example/project/pull/108")
+        .unwrap();
     assert_eq!(
-        repo.state_path(108).parent(),
+        resume.parent(),
         path.parent(),
         "checkin state has to sit where prune_state looks"
     );
-    assert_ne!(repo.state_path(108), path);
+    assert_ne!(resume, path);
     assert!(!path.with_extension("json.tmp").exists());
 }
 
@@ -4783,6 +4793,237 @@ fn enterprise_pr_state_is_cleaned_on_its_own_pull_request() {
         "{calls}"
     );
     assert!(!calls.contains("comments/99"), "{calls}");
+}
+
+/// Cleanup removes the closed Enterprise pull request's local resume state,
+/// and leaves the one kept for the mirror's open pull request of that number.
+#[cfg(unix)]
+#[test]
+fn local_resume_state_is_cleaned_for_its_own_pull_request() {
+    let fx = repo("enterprise-local-state-clean");
+    let saved = serde_json::json!({
+        "version": 2, "round": 1, "next_actor": "b", "status": "approved",
+    });
+    let (config, bin, _) = enterprise_state_fixture(&fx, saved);
+    let state = fx.work.join(".spar").join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let own = state.join("pr-43@ghe.example.com+example+project.json");
+    let mirror = state.join("pr-43@github.com+example+project.json");
+    for path in [&own, &mirror] {
+        std::fs::write(path, r#"{"version":2,"round":1,"next_actor":"b"}"#).unwrap();
+    }
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "clean",
+            "--repo",
+            fx.work.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ],
+        &fx.work,
+        &bin,
+    );
+
+    assert!(ok, "{out}\n{err}");
+    assert!(
+        out.contains("removed state pr-43@ghe.example.com+example+project.json"),
+        "{out}"
+    );
+    assert!(!own.exists());
+    assert!(mirror.exists(), "{out}");
+}
+
+/// gh for a checkout whose origin is example/project on `host`, with PR #43
+/// open at the pushed `feature` branch. Its comments are `comments`, and gh is
+/// signed in there as `login`. Every call is logged to `log`.
+#[cfg(unix)]
+fn origin_on_host(bin: &Path, log: &Path, host: &str, login: &str, comments: &Path) {
+    executable(
+        &bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://{host}/example/project\n' ;;
+  "pr view 43 "*) printf '%s\n' '{{"number":43,"url":"https://{host}/example/project/pull/43","title":"Shared PR","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
+  "api user --hostname {host} --jq .login") printf '{login}\n' ;;
+  "api --paginate repos/example/project/issues/43/comments --hostname {host}") cat '{comments}' ;;
+  "api "*) printf 'pr\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            log = log.display(),
+            comments = comments.display(),
+        ),
+    );
+}
+
+/// A checkout resumes an Enterprise PR, then is repointed at a public mirror
+/// whose PR has the same number and head and an older checkpoint. The mirror
+/// resumes from its own checkpoint. The Enterprise one, newer and kept in the
+/// same checkout, used to win, and its review notes went into the mirror's
+/// state comment.
+#[cfg(unix)]
+#[test]
+fn a_mirror_with_the_same_pr_number_and_head_resumes_from_its_own_state() {
+    let fx = repo("mirror-local-state");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "needs review\n", "Add the change");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let saved = |checkpoint: u64, round: u32, note: &str| {
+        serde_json::json!({
+            "version": 2, "checkpoint": checkpoint, "round": round, "next_actor": "b",
+            "status": "pending", "pr_head": head,
+            "noted": [{"severity": "non_blocking", "title": note}],
+        })
+    };
+    let ghe = fx.dir.join("ghe-comments.json");
+    let mirror = fx.dir.join("mirror-comments.json");
+    std::fs::write(
+        &ghe,
+        serde_json::json!([state_comment(
+            77,
+            "ghe-bot",
+            saved(8, 1, "Private token check")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &mirror,
+        serde_json::json!([state_comment(99, "public-bot", saved(3, 4, "Public typo"))])
+            .to_string(),
+    )
+    .unwrap();
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let failing = bin.join("agent");
+    executable(&failing, "#!/bin/sh\nexit 1\n");
+    let config = fx.dir.join("spar.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nkeep_worktrees = true\nstate_store = \"both\"\n\
+             [style]\npr_comments = \"none\"\n",
+            failing.display().to_string()
+        ),
+    )
+    .unwrap();
+    let resume = || {
+        spar_with_path(
+            &[
+                "resume",
+                "43",
+                "--config",
+                config.to_str().unwrap(),
+                "--repo",
+                fx.work.to_str().unwrap(),
+            ],
+            &fx.dir,
+            &bin,
+        )
+    };
+
+    let ghe_log = fx.dir.join("ghe-gh.log");
+    origin_on_host(&bin, &ghe_log, "ghe.example.com", "ghe-bot", &ghe);
+    let (_, out, err) = resume();
+    let said = format!("{out}{err}");
+    assert!(said.contains("PR #43: resuming at round 2"), "{said}");
+    let private = fx
+        .work
+        .join(".spar/state/pr-43@ghe.example.com+example+project.json");
+    let kept = std::fs::read_to_string(&private).unwrap_or_default();
+    assert!(kept.contains("Private token check"), "{said}\n{kept}");
+
+    let mirror_log = fx.dir.join("mirror-gh.log");
+    origin_on_host(&bin, &mirror_log, "github.com", "public-bot", &mirror);
+    let (_, out, err) = resume();
+
+    let said = format!("{out}{err}");
+    let calls = std::fs::read_to_string(&mirror_log).unwrap();
+    assert!(
+        said.contains("PR #43: resuming at round 5"),
+        "{said}\n{calls}"
+    );
+    assert!(
+        calls.lines().any(|line| line.starts_with(
+            "api -X PATCH repos/example/project/issues/comments/99 --hostname github.com -f body="
+        )),
+        "{calls}"
+    );
+    assert!(calls.contains("Public typo"), "{calls}");
+    assert!(!calls.contains("Private token check"), "{calls}");
+    assert!(std::fs::read_to_string(&private)
+        .unwrap()
+        .contains("Private token check"));
+}
+
+/// An unscoped `pr-N.json` from before the upgrade named who reviews next.
+/// Starting fresh instead would pick the default reviewer, who may have
+/// written the head, so the resume waits for `--next`.
+#[cfg(unix)]
+#[test]
+fn an_unscoped_checkpoint_alone_needs_next_to_resume() {
+    let fx = repo("unscoped-local-state");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "needs review\n", "Add the change");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let legacy = fx.work.join(".spar/state/pr-43.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &legacy,
+        r#"{"version": 1, "round": 2, "next_actor": "a", "status": "pending"}"#,
+    )
+    .unwrap();
+    let comments = fx.dir.join("comments.json");
+    std::fs::write(&comments, "[]").unwrap();
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = fx.dir.join("agent-ran");
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+    );
+    let config = fx.dir.join("spar.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nstate_store = \"local\"\n\
+             [style]\npr_comments = \"none\"\n",
+            agent.display().to_string()
+        ),
+    )
+    .unwrap();
+    origin_on_host(&bin, &fx.dir.join("gh.log"), "github.com", "bot", &comments);
+    let resume = |extra: &[&str]| {
+        let mut args = vec![
+            "resume",
+            "43",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let (_, out, err) = spar_with_path(&args, &fx.dir, &bin);
+        format!("{out}{err}")
+    };
+
+    let said = resume(&[]);
+    assert!(said.contains("resume with --next <agent>"), "{said}");
+    assert!(!ran.exists(), "{said}");
+
+    let said = resume(&["--next", "a"]);
+    assert!(said.contains("starting fresh with a"), "{said}");
 }
 
 // ---------------------------------------------------------------------------

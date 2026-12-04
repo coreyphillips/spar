@@ -4963,6 +4963,69 @@ fn a_mirror_with_the_same_pr_number_and_head_resumes_from_its_own_state() {
         .contains("Private token check"));
 }
 
+/// An unscoped `pr-N.json` from before the upgrade named who reviews next.
+/// Starting fresh instead would pick the default reviewer, who may have
+/// written the head, so the resume waits for `--next`.
+#[cfg(unix)]
+#[test]
+fn an_unscoped_checkpoint_alone_needs_next_to_resume() {
+    let fx = repo("unscoped-local-state");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "needs review\n", "Add the change");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let legacy = fx.work.join(".spar/state/pr-43.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &legacy,
+        r#"{"version": 1, "round": 2, "next_actor": "a", "status": "pending"}"#,
+    )
+    .unwrap();
+    let comments = fx.dir.join("comments.json");
+    std::fs::write(&comments, "[]").unwrap();
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = fx.dir.join("agent-ran");
+    let agent = bin.join("agent");
+    executable(
+        &agent,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+    );
+    let config = fx.dir.join("spar.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nstate_store = \"local\"\n\
+             [style]\npr_comments = \"none\"\n",
+            agent.display().to_string()
+        ),
+    )
+    .unwrap();
+    origin_on_host(&bin, &fx.dir.join("gh.log"), "github.com", "bot", &comments);
+    let resume = |extra: &[&str]| {
+        let mut args = vec![
+            "resume",
+            "43",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let (_, out, err) = spar_with_path(&args, &fx.dir, &bin);
+        format!("{out}{err}")
+    };
+
+    let said = resume(&[]);
+    assert!(said.contains("resume with --next <agent>"), "{said}");
+    assert!(!ran.exists(), "{said}");
+
+    let said = resume(&["--next", "a"]);
+    assert!(said.contains("starting fresh with a"), "{said}");
+}
+
 // ---------------------------------------------------------------------------
 // Staying out of the way
 // ---------------------------------------------------------------------------

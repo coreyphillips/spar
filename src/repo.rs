@@ -7706,6 +7706,19 @@ impl Repo {
             .join(state_file_name(&home, number)))
     }
 
+    /// Whether a `pr-N.json` from before resume state was named for its
+    /// repository is still here. It is never read, because nothing in it says
+    /// which repository it belongs to.
+    pub(crate) fn has_unscoped_state(&self, number: i64) -> bool {
+        self.state_store.writes_local()
+            && self
+                .root
+                .join(STATE_DIR)
+                .join("state")
+                .join(format!("pr-{number}.json"))
+                .is_file()
+    }
+
     /// An error only when `url` does not say which repository holds the pull
     /// request. A file that is missing or does not parse is no state.
     fn read_local_state(&self, number: i64, url: &str) -> Result<Option<PersistedState>> {

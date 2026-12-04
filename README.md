@@ -671,7 +671,8 @@ The local file is named for the PR's host and repository as well as its number
 (`pr-43@github.com+owner+repo.json`), so a checkout whose origin is repointed,
 at a mirror say, never resumes one repository's PR from another's checkpoint.
 A `pr-N.json` from an earlier release names no repository, so it is not read,
-and `spar clean` removes it once that number's PR is finished.
+and `spar clean` removes it once that number's PR is finished. While it is the
+only checkpoint, `resume` needs `--next <agent>` rather than start fresh.
 
 Each checkpoint is bound to the exact published PR head. If the branch moves
 without a matching checkpoint, `resume` refuses to guess who may safely review

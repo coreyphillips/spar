@@ -34,5 +34,6 @@ pub mod template;
 pub mod textsim;
 pub mod tracker;
 pub mod triage;
+pub mod upstream;
 
 pub use error::{Result, SparError};

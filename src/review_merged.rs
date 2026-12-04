@@ -69,8 +69,10 @@ confirm it, say so and label it non-blocking.
 
 Fill problem, reproduction, impact and expected for every finding, since each
 one becomes an issue. Set in_scope=false for a real defect at HEAD that this
-pull request did not bring in. next_action is not used in this mode; set it to
-hand_back.
+pull request did not bring in. Set upstream only for a defect you confirmed is
+in a dependency's own code, not in how this repository uses it; it is then
+recorded with that project instead. next_action is not used in this mode; set
+it to hand_back.
 
 This call reads and nothing else. Do not edit the code, do not commit, and do
 not push. The other reviewer is working in this same checkout right now. Put
@@ -277,17 +279,32 @@ fn record(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], re
     let mut outcomes: Vec<(usize, Followup)> = Vec::new();
     for &i in &picked {
         let j = &judged[i];
-        let recorded = file_followup_found(
-            repo,
-            &j.finding.title,
-            &report_for(j, read),
-            &found_line(j, read),
-            cfg,
-            state,
-        );
-        if let Followup::Recorded(url) = &recorded {
-            state.filed.push(url.clone());
-        }
+        let report = report_for(j, read);
+        let found = found_line(j, read);
+        // Traced into a dependency: recorded with that project, and kept off
+        // the list of this repository's issues.
+        let upstream = j.finding.upstream.as_ref().and_then(|upstream| {
+            crate::upstream::record(
+                repo,
+                cfg,
+                upstream,
+                &j.finding.title,
+                &report,
+                &found,
+                state,
+            )
+        });
+        let recorded = match upstream {
+            Some(recorded) => recorded,
+            None => {
+                let recorded =
+                    file_followup_found(repo, &j.finding.title, &report, &found, cfg, state);
+                if let Followup::Recorded(url) = &recorded {
+                    state.filed.push(url.clone());
+                }
+                recorded
+            }
+        };
         outcomes.push((i, recorded));
     }
     disputes(repo, state, judged);

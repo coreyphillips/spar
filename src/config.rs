@@ -192,6 +192,36 @@ impl std::fmt::Display for Followups {
     }
 }
 
+/// What happens to a defect whose cause is in a dependency's own code.
+///
+/// The right place for it is that project's tracker, not this one: a fix in
+/// this repository can only work around it. Filing on somebody else's tracker
+/// is their notification and their triage queue, so only a project you
+/// maintain gets an issue, and the rest are written down for you to take
+/// upstream yourself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Upstream {
+    /// File an issue on a project you maintain, and note the rest in
+    /// `.spar/upstream.md`.
+    Issues,
+    /// Note every one in `.spar/upstream.md`, filing nothing anywhere else.
+    Local,
+    /// Treat a dependency's defect like any other finding, as `followups`
+    /// says.
+    Off,
+}
+
+impl std::fmt::Display for Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Upstream::Issues => "issues",
+            Upstream::Local => "local",
+            Upstream::Off => "off",
+        })
+    }
+}
+
 /// Whether a pull request spar opens starts as a draft, and when it stops being
 /// one.
 ///
@@ -560,6 +590,13 @@ pub struct LoopCfg {
     pub state_store: StateStore,
     pub branch_prefix: String,
     pub followups: Followups,
+    /// What happens to a defect whose cause is in a dependency's own code.
+    pub upstream: Upstream,
+    /// Projects whose tracker spar files a dependency's defect on, as
+    /// `owner/name` or `owner/*`, with an optional host in front. A project
+    /// under this repository's own owner counts without being listed, when
+    /// GitHub says you can push to it.
+    pub maintained: Vec<String>,
     /// File a non-blocking finding as a follow-up.
     ///
     /// Off by default, and this is the setting that stops a run breeding. A
@@ -721,6 +758,8 @@ impl Default for LoopCfg {
             state_store: StateStore::Local,
             branch_prefix: String::new(),
             followups: Followups::Local,
+            upstream: Upstream::Issues,
+            maintained: Vec::new(),
             file_non_blocking: false,
             max_followups: 5,
             max_split_parts: 4,

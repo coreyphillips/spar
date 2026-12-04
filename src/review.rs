@@ -2106,7 +2106,7 @@ fn approve(
         )?;
         repo.merge_pr_at_head(ctx.pr_number, published_head, released)?;
         state.status = Status::Merged;
-        repo.clear_state(ctx.pr_number); // nothing left to resume
+        repo.clear_state(ctx.pr_number, &ctx.pr_url); // nothing left to resume
         log!("{}: merged", ctx.label);
         let some_met = state.criteria.iter().any(|c| c.status == Some(Mark::Met));
         if state.ticks_criteria && ctx.subject != ctx.pr_number && some_met {

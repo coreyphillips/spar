@@ -667,6 +667,12 @@ from another machine. That comment is identified by the marker opening the body,
 by the payload parsing, and by the author being spar's own account, so a comment
 somebody wrote about the block is never patched over or deleted, only reported.
 
+The local file is named for the PR's host and repository as well as its number
+(`pr-43@github.com+owner+repo.json`), so a checkout whose origin is repointed,
+at a mirror say, never resumes one repository's PR from another's checkpoint.
+A `pr-N.json` from an earlier release names no repository, so it is not read,
+and `spar clean` removes it once that number's PR is finished.
+
 Each checkpoint is bound to the exact published PR head. If the branch moves
 without a matching checkpoint, `resume` refuses to guess who may safely review
 it. Choose the reviewer explicitly with `--next <agent>`; spar then keeps filed
@@ -1165,8 +1171,9 @@ What an event leads to is a table, not a judgement:
   nothing. A push to your own branch is never news. A bot's reply to an answer
   spar already gave in a thread gets nothing, and after `max_checkins` runs that
   said or pushed something the pull request is left for you.
-- A pull request in the custody loop's hands, with `.spar/state/pr-N.json` and
-  no review record, is left to `spar resume`, and the log says so once.
+- A pull request in the custody loop's hands, with resume state in
+  `.spar/state/` and no review record, is left to `spar resume`, and the log
+  says so once.
 - A mention on an issue that has an open pull request spar reviewed, made after
   that review, gives that pull request a second look on the same terms as its
   own: none once it has had `max_rechecks`, and none when it is yours.

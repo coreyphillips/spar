@@ -1706,16 +1706,50 @@ pub fn parse_issue_assignments(text: &str) -> Option<crate::model::AssignedIssue
     assigned_issue(v.pointer("/data/repository/issue")?)
 }
 
-/// The pull request a per item state file is about: `pr-12.json`,
-/// `review-12.json`, `checkin-12.json`. None for anything else, so the shared
+/// The pull request a per item state file is about: `pr-12@host+owner+name.json`,
+/// `review-12.json`, `checkin-12.json`, and `pr-12.json` from before resume
+/// state was named for its repository. None for anything else, so the shared
 /// files beside them, `spend.json` and the rest, are never touched.
 pub(crate) fn state_file_number(name: &str) -> Option<i64> {
     let stem = name.strip_suffix(".json")?;
-    ["pr-", "review-", "checkin-"]
-        .iter()
-        .find_map(|prefix| stem.strip_prefix(prefix))
-        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|digits| digits.parse().ok())
+    let digits = match stem.strip_prefix("pr-") {
+        Some(rest) => rest.split_once('@').map_or(rest, |(number, _)| number),
+        None => ["review-", "checkin-"]
+            .iter()
+            .find_map(|prefix| stem.strip_prefix(prefix))?,
+    };
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// The file name of pull request `number`'s resume state at `home`, such as
+/// `pr-43@ghe.example.com+example+project.json`.
+///
+/// Each part is lowercased, as GitHub compares them, and any byte but a
+/// letter, digit, dot, hyphen or underscore is escaped. So no two
+/// repositories share a name, and a host's port separator, which Windows
+/// refuses in a file name, never reaches one.
+fn state_file_name(home: &PrHome, number: i64) -> String {
+    let part = |text: &str| -> String {
+        text.bytes()
+            .map(|b| match b.to_ascii_lowercase() {
+                b @ (b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_') => char::from(b).to_string(),
+                b => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    format!(
+        "pr-{number}@{}+{}+{}.json",
+        part(home.host),
+        part(home.owner),
+        part(home.name)
+    )
+}
+
+/// Whether `name` is resume state named for a repository.
+fn is_resume_state_file(name: &str) -> bool {
+    name.starts_with("pr-") && name.contains('@') && state_file_number(name).is_some()
 }
 
 /// Whether the viewer has already submitted this review: exactly one of these
@@ -7657,27 +7691,39 @@ impl Repo {
         std::fs::read_to_string(self.pending_comment_path(number)).ok()
     }
 
-    pub fn state_path(&self, number: i64) -> PathBuf {
-        self.root
+    /// Where the resume state of pull request `number`, at `url`, is kept.
+    ///
+    /// Named for the pull request's host and repository as well as its
+    /// number. A checkout whose origin is repointed, at a public mirror say,
+    /// can meet a pull request with the same number and head, and resuming it
+    /// from this one's checkpoint would post this one's review notes there.
+    pub fn state_path(&self, number: i64, url: &str) -> Result<PathBuf> {
+        let home = state_home(url, number)?;
+        Ok(self
+            .root
             .join(STATE_DIR)
             .join("state")
-            .join(format!("pr-{number}.json"))
+            .join(state_file_name(&home, number)))
     }
 
-    fn read_local_state(&self, number: i64) -> Option<PersistedState> {
-        let path = self.state_path(number);
-        let text = std::fs::read_to_string(&path).ok()?;
+    /// An error only when `url` does not say which repository holds the pull
+    /// request. A file that is missing or does not parse is no state.
+    fn read_local_state(&self, number: i64, url: &str) -> Result<Option<PersistedState>> {
+        let path = self.state_path(number, url)?;
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(None);
+        };
         match serde_json::from_str(&text) {
-            Ok(state) => Some(state),
+            Ok(state) => Ok(Some(state)),
             Err(_) => {
                 logdim!("could not read {}, starting fresh", path.display());
-                None
+                Ok(None)
             }
         }
     }
 
     pub fn read_state(&self, pr: &PrView) -> Option<PersistedState> {
-        if let Some(local) = self.read_local_state(pr.number) {
+        if let Some(local) = self.read_local_state(pr.number, &pr.url).ok().flatten() {
             return Some(local);
         }
         if self.state_store.writes_pr() {
@@ -7693,11 +7739,11 @@ impl Repo {
         pr: &PrView,
         actual_head: &str,
     ) -> Result<Option<PersistedState>> {
-        let local = self
-            .state_store
-            .writes_local()
-            .then(|| self.read_local_state(pr.number))
-            .flatten();
+        let local = if self.state_store.writes_local() {
+            self.read_local_state(pr.number, &pr.url)?
+        } else {
+            None
+        };
         let remote = if self.state_store.writes_pr() {
             self.try_read_pr_state(pr.number, &pr.url)?
         } else {
@@ -7725,7 +7771,7 @@ impl Repo {
     }
 
     /// Save state for pull request `number`, whose address is `url`. The
-    /// address is only read when the state goes on the pull request.
+    /// address says which file and which comment hold it.
     pub fn write_state(&self, number: i64, url: &str, state: &PersistedState) -> Result<()> {
         let remote_state = if self.state_store.writes_pr() {
             self.try_read_pr_state(number, url)
@@ -7749,13 +7795,13 @@ impl Repo {
         } else {
             0
         };
-        let local_checkpoint = self
-            .state_store
-            .writes_local()
-            .then(|| self.read_local_state(number))
-            .flatten()
-            .map(|saved| saved.checkpoint)
-            .unwrap_or_default();
+        let local_checkpoint = if self.state_store.writes_local() {
+            self.read_local_state(number, url)?
+                .map(|saved| saved.checkpoint)
+                .unwrap_or_default()
+        } else {
+            0
+        };
         let mut stamped = state.clone();
         stamped.checkpoint = state
             .checkpoint
@@ -7765,7 +7811,7 @@ impl Repo {
             .saturating_add(1);
         self.remember_checkpoint(number, stamped.checkpoint);
         if self.state_store.writes_local() {
-            write_json_atomic(&self.state_path(number), &stamped)?;
+            write_json_atomic(&self.state_path(number, url)?, &stamped)?;
         }
         if self.state_store.writes_pr() {
             self.write_pr_state(number, url, &stamped)?;
@@ -7929,9 +7975,12 @@ impl Repo {
             .map(|(id, _)| *id))
     }
 
-    /// Drop state once the PR is finished and there is nothing to resume.
-    pub fn clear_state(&self, number: i64) {
-        let path = self.state_path(number);
+    /// Drop state once the PR at `url` is finished and there is nothing to
+    /// resume.
+    pub fn clear_state(&self, number: i64, url: &str) {
+        let Ok(path) = self.state_path(number, url) else {
+            return;
+        };
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("json.tmp"));
     }
@@ -7959,7 +8008,20 @@ impl Repo {
 
         let mut removed = Vec::new();
         for (number, mut names) in by_number {
-            if !is_finished(&self.pr_state(number)) {
+            // Resume state goes only when it is named for the pull request
+            // whose state was read. One named for another repository belongs
+            // to a different pull request with this number.
+            let state = if names.iter().any(|name| is_resume_state_file(name)) {
+                let Ok((state, url)) = self.try_pr_state_and_url(number) else {
+                    continue;
+                };
+                let own = pr_home(&url, number).map(|home| state_file_name(&home, number));
+                names.retain(|name| !is_resume_state_file(name) || own.as_ref() == Some(name));
+                state
+            } else {
+                self.pr_state(number)
+            };
+            if !is_finished(&state) {
                 continue;
             }
             names.sort();
@@ -10797,12 +10859,12 @@ impl PrHome<'_> {
     }
 }
 
-/// Where pull request `number` is, for reading or writing its state comment.
+/// Where pull request `number` is, for reading or writing its state.
 fn state_home(url: &str, number: i64) -> Result<PrHome<'_>> {
     pr_home(url, number).ok_or_else(|| {
         spar_err!(
             "could not tell which repository holds PR #{number} from its address {url:?}, so its \
-             state comment was not read or written"
+             state was not read or written"
         )
     })
 }
@@ -11093,7 +11155,10 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("state comments unavailable"));
-        assert!(!repo.state_path(7).exists());
+        assert!(!repo
+            .state_path(7, "https://github.com/example/project/pull/7")
+            .unwrap()
+            .exists());
         assert_eq!(0, repo.remembered_checkpoint(7));
         assert_eq!(
             WriteSummary {
@@ -11102,6 +11167,62 @@ mod tests {
             },
             repo.write_summary()
         );
+    }
+
+    /// A checkout repointed from an Enterprise repository at its public
+    /// mirror meets a pull request with the same number and head. Each
+    /// resumes from its own checkpoint, however much newer the other's is.
+    #[test]
+    fn same_numbered_pull_requests_resume_from_their_own_local_state() {
+        let root = std::env::temp_dir().join(format!(
+            "spar-state-scope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _fixture = ReviewFixture { root: root.clone() };
+        let mut repo = repo_for_titles();
+        repo.root = root;
+        let enterprise = "https://ghe.example.com/example/project/pull/43";
+        let mirror = "https://github.com/example/project/pull/43";
+        let saved = |checkpoint, note: &str| PersistedState {
+            version: 2,
+            checkpoint,
+            round: 1,
+            next_actor: "b".into(),
+            status: Status::Pending,
+            pr_head: "abc123".into(),
+            ledger: Ledger::new(),
+            filed: Vec::new(),
+            open_findings: Vec::new(),
+            disputes: Vec::new(),
+            noted: vec![Finding {
+                title: note.into(),
+                ..Finding::default()
+            }],
+        };
+        let pr = |url: &str| -> PrView {
+            serde_json::from_value(serde_json::json!({"number": 43, "url": url})).unwrap()
+        };
+
+        repo.write_state(43, mirror, &saved(2, "mirror note"))
+            .unwrap();
+        repo.write_state(43, enterprise, &saved(40, "private note"))
+            .unwrap();
+
+        let resumed = |url| {
+            repo.read_state_for_head(&pr(url), "abc123")
+                .unwrap()
+                .unwrap()
+                .noted[0]
+                .title
+                .clone()
+        };
+        assert_eq!("mirror note", resumed(mirror));
+        assert_eq!("private note", resumed(enterprise));
     }
 
     #[test]
@@ -14482,7 +14603,42 @@ mod review_record_tests {
     use serde_json::json;
 
     #[test]
+    fn resume_state_is_named_for_the_pull_requests_repository() {
+        let home = |url| pr_home(url, 43).unwrap();
+        assert_eq!(
+            "pr-43@ghe.example.com+example+project.json",
+            state_file_name(&home("https://ghe.example.com/example/project/pull/43"), 43)
+        );
+        assert_eq!(
+            "pr-43@github.com+example+project.json",
+            state_file_name(&home("https://GitHub.com/Example/Project/pull/43"), 43),
+            "GitHub reads a name the same in any case"
+        );
+        assert_eq!(
+            "pr-43@ghe.example.com%3A8443+example+project.json",
+            state_file_name(
+                &home("https://ghe.example.com:8443/example/project/pull/43"),
+                43
+            )
+        );
+        assert_ne!(
+            state_file_name(&home("https://github.com/a+b/c/pull/43"), 43),
+            state_file_name(&home("https://github.com/a/b+c/pull/43"), 43),
+            "the separator is escaped inside a part"
+        );
+        assert!(is_resume_state_file(
+            "pr-43@ghe.example.com+example+project.json"
+        ));
+        assert!(!is_resume_state_file("pr-43.json"));
+        assert!(!is_resume_state_file("review-43.json"));
+    }
+
+    #[test]
     fn prune_state_knows_which_files_belong_to_a_pull_request() {
+        assert_eq!(
+            Some(12),
+            state_file_number("pr-12@github.com+example+project.json")
+        );
         assert_eq!(Some(12), state_file_number("pr-12.json"));
         assert_eq!(Some(12), state_file_number("review-12.json"));
         assert_eq!(Some(12), state_file_number("checkin-12.json"));
@@ -14493,6 +14649,8 @@ mod review_record_tests {
             "listen.json",
             "pr-.json",
             "pr-12.json.tmp",
+            "pr-12@github.com+example+project.json.tmp",
+            "pr-@github.com+example+project.json",
             "pr-x.json",
             // A review after the merge is about a finished pull request by
             // definition. Pruning it would have the next sweep read it again.

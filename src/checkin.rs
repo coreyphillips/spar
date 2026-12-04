@@ -1585,9 +1585,9 @@ fn post(
         .collect();
     if let Some(text) = summary {
         let posted = if on_issue {
-            repo.comment_issue_on(number, &text, Some(host))
+            repo.comment_issue_on(number, &text, host)
         } else {
-            repo.comment_pr_on(number, &text, Some(host)).map(|_| ())
+            repo.comment_pr_on(number, &text, host).map(|_| ())
         };
         match posted {
             Ok(()) => {

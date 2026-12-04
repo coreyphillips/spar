@@ -2166,14 +2166,9 @@ fn cmd_post(
             continue;
         }
         // A saved answer names the mentions it judged, and it belongs on its
-        // issue, which `gh pr comment` refuses. The comments already there are
-        // read on the checkout's host, where `gh issue comment` posts it, as
-        // `spar answer` does: gh's default host may not hold this repository.
+        // issue, which `gh pr comment` refuses.
         if !answer::answered_keys(&text).is_empty() {
-            let posted = repo
-                .github_host()
-                .and_then(|host| repo.comment_issue_on(*number, &text, Some(host)));
-            match posted {
+            match repo.comment_issue(*number, &text) {
                 Ok(()) => {
                     log!("posted to #{number}");
                     answer::note_posted(&repo, *number, &text);
@@ -2186,14 +2181,8 @@ fn cmd_post(
             continue;
         }
         // Through the style gate like anything else spar sends, so an edit that
-        // reintroduces a banned dash is caught rather than published. The
-        // comments are read on the checkout's host for the same reason as an
-        // answer's: `gh pr comment` posts there, and only a copy there is this
-        // review.
-        let posted = repo
-            .record_failed_write(repo.github_host())
-            .and_then(|host| repo.comment_pr_on(*number, &text, Some(host)));
-        match posted {
+        // reintroduces a banned dash is caught rather than published.
+        match repo.comment_pr(*number, &text) {
             Ok(url) => {
                 log!(
                     "posted to PR #{number}{}",

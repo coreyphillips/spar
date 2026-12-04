@@ -7609,6 +7609,9 @@ fn a_post_with_no_address_still_succeeds_without_a_link() {
 /// github.com as gh's default host. github.com has an example/project of its
 /// own, signed in as another account, and accepts a review there as well.
 /// A review sent with line comments is refused when `SPAR_FAKE_INLINE_FAILS=1`.
+/// The pull request has no comments on Enterprise. Its namesake on github.com
+/// is a 404, or has the comments in the file `SPAR_FAKE_MIRROR` names.
+/// `gh pr comment` fails with a 502 when `SPAR_FAKE_POST_FAILS=1`.
 fn enterprise_review_gh(number: i64, head: &str) -> String {
     format!(
         r#"set -eu
@@ -7619,6 +7622,12 @@ case "$*" in
   "pr view {number} --json author") printf '%s\n' '{{"author":{{"login":"someone-else"}}}}' ;;
   "pr view {number} --json headRefOid") printf '%s\n' '{{"headRefOid":"{head}"}}' ;;
   "pr view {number} "*) printf '%s\n' '{{"number":{number},"url":"https://ghe.example.com/example/project/pull/{number}","title":"PR {number}","body":"","headRefName":"feature-{number}","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
+  "pr comment {number} --body "*)
+    if [ "${{SPAR_FAKE_POST_FAILS:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
+    printf 'https://ghe.example.com/example/project/pull/{number}#issuecomment-7\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments")
+    if [ -n "${{SPAR_FAKE_MIRROR:-}}" ]; then cat "$SPAR_FAKE_MIRROR"; else printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1; fi ;;
   "api graphql "*) printf '%s\n' '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[]}}}}}}}}}}' ;;
   "api -X POST repos/example/project/pulls/{number}/reviews --hostname ghe.example.com "*)
     case "$*" in
@@ -7736,6 +7745,116 @@ fn a_refused_enterprise_review_is_read_back_and_resent_on_its_own_host() {
         "https://ghe.example.com/example/project/pull/5#pullrequestreview-124",
     );
     reviewed_on_enterprise_only(&log);
+}
+
+/// `spar review 5` without a verdict, on `enterprise_review_gh`. With
+/// `mirror`, github.com's example/project #5 already has the comment this
+/// review posts, taken from a dry run first. Returns the fixture, whether the
+/// run succeeded, what it printed, and the gh log.
+#[cfg(unix)]
+fn plain_enterprise_review(
+    tag: &str,
+    mirror: bool,
+    env: &[(&str, &str)],
+) -> (Fixture, bool, String, String) {
+    let fx = repo(tag);
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    let gh = enterprise_review_gh(5, &head);
+    let comments = fx.dir.join("mirror-comments.json");
+    let mut vars = env.to_vec();
+    if mirror {
+        let (ok, out, _) = review_run(&fx, &["5", "--dry-run"], CLEAN_REVIEW, CLEAN_REVIEW, &gh);
+        assert!(ok, "{out}");
+        let text = Repo::open(&fx.work, &cfg())
+            .unwrap()
+            .read_pending_comment(5)
+            .expect("the dry run saved the review");
+        let mirrored = serde_json::json!([{
+            "body": format!("{text}\n\n{}", spar::repo::COMMENT_MARKER),
+            "html_url": "https://github.com/example/project/pull/5#issuecomment-1",
+        }]);
+        std::fs::write(&comments, mirrored.to_string()).unwrap();
+        std::fs::remove_file(fx.dir.join("gh.log")).unwrap();
+        vars.push(("SPAR_FAKE_MIRROR", comments.to_str().unwrap()));
+    }
+    let (ok, out, log) = review_run_with(&fx, &["5"], CLEAN_REVIEW, CLEAN_REVIEW, &gh, &vars, "");
+    (fx, ok, out, log)
+}
+
+/// How many times #5's comments were read, each on Enterprise.
+#[cfg(unix)]
+fn comments_read_on_enterprise(log: &str) -> usize {
+    let reads: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("issues/5/comments"))
+        .collect();
+    for read in &reads {
+        assert!(
+            read.ends_with("--hostname ghe.example.com"),
+            "{read}\n{log}"
+        );
+    }
+    reads.len()
+}
+
+/// A review comment for an Enterprise pull request is checked for on that
+/// host. It used to be looked for on gh's default host, where a 404 kept it
+/// from being posted at all.
+#[test]
+#[cfg(unix)]
+fn a_plain_enterprise_review_reads_the_comments_on_its_own_host() {
+    let (fx, ok, out, log) = plain_enterprise_review("reviewghecomment", false, &[]);
+
+    assert!(ok, "{out}\n{log}");
+    linked(
+        &out,
+        5,
+        "https://ghe.example.com/example/project/pull/5#issuecomment-7",
+    );
+    assert_eq!(1, comments_read_on_enterprise(&log), "{log}");
+    assert_eq!(1, log.matches("pr comment 5 --body ").count(), "{log}");
+    assert!(read_record(&fx, 5).posted);
+}
+
+/// The same comment on a public mirror with the same name and number is not
+/// this review, so it still goes up on Enterprise.
+#[test]
+#[cfg(unix)]
+fn a_plain_enterprise_review_is_not_taken_for_a_mirrors_comment() {
+    let (_fx, ok, out, log) = plain_enterprise_review("reviewghemirror", true, &[]);
+
+    assert!(ok, "{out}\n{log}");
+    linked(
+        &out,
+        5,
+        "https://ghe.example.com/example/project/pull/5#issuecomment-7",
+    );
+    assert!(!out.contains("https://github.com/"), "{out}");
+    assert_eq!(1, comments_read_on_enterprise(&log), "{log}");
+    assert_eq!(1, log.matches("pr comment 5 --body ").count(), "{log}");
+}
+
+/// A failed post is read back on Enterprise too, so the mirror's copy does not
+/// make it a success.
+#[test]
+#[cfg(unix)]
+fn a_failed_enterprise_review_is_not_recovered_from_a_mirrors_comment() {
+    let (fx, ok, out, log) = plain_enterprise_review(
+        "reviewghemirrorfails",
+        true,
+        &[("SPAR_FAKE_POST_FAILS", "1")],
+    );
+
+    assert!(!ok, "{out}\n{log}");
+    assert!(out.contains("could not post the review. Saved to"), "{out}");
+    assert!(!out.contains("https://github.com/"), "{out}");
+    assert_eq!(
+        2,
+        comments_read_on_enterprise(&log),
+        "the duplicate check, then the read back:\n{log}"
+    );
+    assert!(!read_record(&fx, 5).posted);
 }
 
 /// A pull request whose address names no repository gets no review, rather

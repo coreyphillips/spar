@@ -6470,6 +6470,20 @@ impl Repo {
         self.try_pr_state(number).unwrap_or_default()
     }
 
+    /// A pull request's state and its address, read together so whatever is
+    /// done because of the state is done at that address.
+    fn try_pr_state_and_url(&self, number: i64) -> Result<(String, String)> {
+        #[derive(Deserialize)]
+        struct Row {
+            state: String,
+            url: String,
+        }
+        let text = self.gh(&["pr", "view", &number.to_string(), "--json", "state,url"])?;
+        let row: Row = serde_json::from_str(text.trim())
+            .map_err(|e| spar_err!("unexpected shape for PR #{number}: {e}"))?;
+        Ok((row.state, row.url))
+    }
+
     /// The commit currently exposed as a pull request's head.
     pub fn pr_head_oid(&self, number: i64) -> Result<String> {
         let text = self.gh(&["pr", "view", &number.to_string(), "--json", "headRefOid"])?;
@@ -7667,39 +7681,42 @@ impl Repo {
             return Some(local);
         }
         if self.state_store.writes_pr() {
-            return self.read_pr_state(pr.number);
+            return self.read_pr_state(pr);
         }
         None
     }
 
+    /// A failed read of the pull request's state comment is an error, not a
+    /// fresh start: the first save would replace that comment.
     pub(crate) fn read_state_for_head(
         &self,
         pr: &PrView,
         actual_head: &str,
-    ) -> Option<PersistedState> {
+    ) -> Result<Option<PersistedState>> {
         let local = self
             .state_store
             .writes_local()
             .then(|| self.read_local_state(pr.number))
             .flatten();
-        let remote = self
-            .state_store
-            .writes_pr()
-            .then(|| self.read_pr_state(pr.number))
-            .flatten();
+        let remote = if self.state_store.writes_pr() {
+            self.try_read_pr_state(pr.number, &pr.url)?
+        } else {
+            None
+        };
         let candidates: Vec<PersistedState> = [local, remote].into_iter().flatten().collect();
         if let Some(checkpoint) = candidates.iter().map(|state| state.checkpoint).max() {
             self.remember_checkpoint(pr.number, checkpoint);
         }
-        choose_state_for_head(candidates, actual_head)
+        Ok(choose_state_for_head(candidates, actual_head))
     }
 
-    fn read_pr_state(&self, number: i64) -> Option<PersistedState> {
-        self.try_read_pr_state(number).ok().flatten()
+    fn read_pr_state(&self, pr: &PrView) -> Option<PersistedState> {
+        self.try_read_pr_state(pr.number, &pr.url).ok().flatten()
     }
 
-    fn try_read_pr_state(&self, number: i64) -> Result<Option<PersistedState>> {
-        for (_, body) in self.try_state_comments(number)?.into_iter().rev() {
+    fn try_read_pr_state(&self, number: i64, url: &str) -> Result<Option<PersistedState>> {
+        let home = state_home(url, number)?;
+        for (_, body) in self.try_state_comments(number, &home)?.into_iter().rev() {
             if let Some(state) = parse_state_comment(&body) {
                 return Ok(Some(state));
             }
@@ -7707,18 +7724,21 @@ impl Repo {
         Ok(None)
     }
 
-    pub fn write_state(&self, number: i64, state: &PersistedState) -> Result<()> {
+    /// Save state for pull request `number`, whose address is `url`. The
+    /// address is only read when the state goes on the pull request.
+    pub fn write_state(&self, number: i64, url: &str, state: &PersistedState) -> Result<()> {
         let remote_state = if self.state_store.writes_pr() {
-            self.try_read_pr_state(number)
+            self.try_read_pr_state(number, url)
         } else {
             Ok(None)
         };
-        self.write_state_after_remote_read(number, state, remote_state)
+        self.write_state_after_remote_read(number, url, state, remote_state)
     }
 
     fn write_state_after_remote_read(
         &self,
         number: i64,
+        url: &str,
         state: &PersistedState,
         remote_state: Result<Option<PersistedState>>,
     ) -> Result<()> {
@@ -7748,7 +7768,7 @@ impl Repo {
             write_json_atomic(&self.state_path(number), &stamped)?;
         }
         if self.state_store.writes_pr() {
-            self.write_pr_state(number, &stamped)?;
+            self.write_pr_state(number, url, &stamped)?;
         }
         Ok(())
     }
@@ -7771,23 +7791,36 @@ impl Repo {
         *saved = (*saved).max(checkpoint);
     }
 
-    fn write_pr_state(&self, number: i64, state: &PersistedState) -> Result<()> {
+    /// Create or replace the state comment on pull request `number` at `url`.
+    ///
+    /// Every request names the pull request's own host and repository. Without
+    /// them gh sends it to its default host, which can hold a mirror with the
+    /// same name and number and a state comment of its own.
+    fn write_pr_state(&self, number: i64, url: &str, state: &PersistedState) -> Result<()> {
         // Not run through clean(): this is structured data, and scrubbing would
         // corrupt refutation text stored in the ledger. It sits inside an
         // unclosed HTML comment so GitHub renders it as nothing.
         let serialized = self.record_failed_write(serde_json::to_string_pretty(state))?;
         let body = format!("{STATE_MARKER}\n{}\n-->", serialized);
-        let comment_id = self.record_failed_write(self.try_state_comment_id(number))?;
-        if let Some(id) = comment_id {
-            let path = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
-            let field = format!("body={body}");
-            let written = self
-                .gh(&["api", "-X", "PATCH", &path, "-f", &field, "--silent"])
-                .map(|_| ());
-            return self.record_write(written);
-        }
+        let field = format!("body={body}");
+        let home = self.record_failed_write(state_home(url, number))?;
+        let comment_id = self.record_failed_write(self.try_state_comment_id(number, &home))?;
+        let (method, path) = match comment_id {
+            Some(id) => ("PATCH", home.issue_comment(id)),
+            None => ("POST", home.issue_comments(number)),
+        };
         let written = self
-            .gh(&["pr", "comment", &number.to_string(), "--body", &body])
+            .gh(&[
+                "api",
+                "-X",
+                method,
+                &path,
+                "--hostname",
+                home.host,
+                "-f",
+                &field,
+                "--silent",
+            ])
             .map(|_| ());
         self.record_write(written)
     }
@@ -7795,20 +7828,8 @@ impl Repo {
     /// Top level comments on `host`. Works for issues and pull requests alike,
     /// because GitHub serves both from the issues endpoint.
     pub fn issue_comments(&self, number: i64, host: &str) -> Result<Vec<Value>> {
-        self.issue_comments_on(number, Some(host))
-    }
-
-    /// The same on gh's default host.
-    pub fn try_issue_comments(&self, number: i64) -> Result<Vec<Value>> {
-        self.issue_comments_on(number, None)
-    }
-
-    /// `try_issue_comments` asked of `host`, or of gh's default host for
-    /// `None`.
-    fn issue_comments_on(&self, number: i64, host: Option<&str>) -> Result<Vec<Value>> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments");
-        let args = [&["api", "--paginate", path.as_str()], &on_host(host)[..]].concat();
-        try_parse_comment_pages(&self.gh(&args)?)
+        try_parse_comment_pages(&self.gh(&["api", "--paginate", &path, "--hostname", host])?)
     }
 
     /// An issue as the REST API returns it, which is the one read that says
@@ -7863,11 +7884,13 @@ impl Repo {
     /// gets deleted. A comment matching the marker loosely, which is what
     /// somebody asking "why is there a `<!-- spar:state` block on this PR?"
     /// writes, is named in the log and left exactly where it is.
-    fn try_state_comments(&self, number: i64) -> Result<Vec<(i64, String)>> {
-        let viewer = self.viewer_login()?.to_string();
+    ///
+    /// Read at `home`, as whoever gh is signed in as there.
+    fn try_state_comments(&self, number: i64, home: &PrHome) -> Result<Vec<(i64, String)>> {
+        let viewer = self.viewer_login_on(home.host)?;
         let mut mine = Vec::new();
         let mut theirs = Vec::new();
-        for comment in self.try_issue_comments(number)? {
+        for comment in self.issue_comments_at(number, home)? {
             let Some(body) = comment.get("body").and_then(Value::as_str) else {
                 continue;
             };
@@ -7899,8 +7922,11 @@ impl Repo {
         Ok(mine)
     }
 
-    fn try_state_comment_id(&self, number: i64) -> Result<Option<i64>> {
-        Ok(self.try_state_comments(number)?.last().map(|(id, _)| *id))
+    fn try_state_comment_id(&self, number: i64, home: &PrHome) -> Result<Option<i64>> {
+        Ok(self
+            .try_state_comments(number, home)?
+            .last()
+            .map(|(id, _)| *id))
     }
 
     /// Drop state once the PR is finished and there is nothing to resume.
@@ -7976,8 +8002,8 @@ impl Repo {
 
         let mut removed = Vec::new();
         for number in numbers {
-            let state = match self.record_failed_write(self.try_pr_state(number)) {
-                Ok(state) => state,
+            let (state, url) = match self.record_failed_write(self.try_pr_state_and_url(number)) {
+                Ok(read) => read,
                 Err(e) => {
                     logdim!("could not inspect PR #{number} for state cleanup: {e}");
                     continue;
@@ -7986,17 +8012,27 @@ impl Repo {
             if !is_finished(&state) {
                 continue;
             }
-            let comments = match self.record_failed_write(self.try_state_comments(number)) {
-                Ok(comments) => comments,
+            let found = state_home(&url, number)
+                .and_then(|home| Ok((home, self.try_state_comments(number, &home)?)));
+            let (home, comments) = match self.record_failed_write(found) {
+                Ok(found) => found,
                 Err(e) => {
                     logdim!("could not inspect state comments on PR #{number}: {e}");
                     continue;
                 }
             };
             for (id, _) in comments {
-                let path = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
+                let path = home.issue_comment(id);
                 let deleted = self
-                    .gh(&["api", "-X", "DELETE", &path, "--silent"])
+                    .gh(&[
+                        "api",
+                        "-X",
+                        "DELETE",
+                        &path,
+                        "--hostname",
+                        home.host,
+                        "--silent",
+                    ])
                     .map(|_| ());
                 match self.record_write(deleted) {
                     Ok(()) => removed.push(format!("state comment on PR #{number}")),
@@ -10755,6 +10791,20 @@ impl PrHome<'_> {
             self.owner, self.name
         )
     }
+
+    fn issue_comment(&self, id: i64) -> String {
+        format!("repos/{}/{}/issues/comments/{id}", self.owner, self.name)
+    }
+}
+
+/// Where pull request `number` is, for reading or writing its state comment.
+fn state_home(url: &str, number: i64) -> Result<PrHome<'_>> {
+    pr_home(url, number).ok_or_else(|| {
+        spar_err!(
+            "could not tell which repository holds PR #{number} from its address {url:?}, so its \
+             state comment was not read or written"
+        )
+    })
 }
 
 /// Where `https://host/owner/name/pull/{number}` is. None for any other
@@ -11036,6 +11086,7 @@ mod tests {
         let error = repo
             .write_state_after_remote_read(
                 7,
+                "https://github.com/example/project/pull/7",
                 &state,
                 Err(crate::error::SparError::new("state comments unavailable")),
             )

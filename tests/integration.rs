@@ -1878,7 +1878,8 @@ fn state_round_trips_through_the_local_store() {
             ..Finding::default()
         }],
     };
-    repo.write_state(7, &state).unwrap();
+    repo.write_state(7, "https://github.com/example/project/pull/7", &state)
+        .unwrap();
 
     let text = std::fs::read_to_string(repo.state_path(7)).unwrap();
     let back: PersistedState = serde_json::from_str(&text).unwrap();
@@ -1921,7 +1922,9 @@ fn a_state_checkpoint_failure_is_reported() {
         noted: vec![],
     };
 
-    assert!(repo.write_state(7, &state).is_err());
+    assert!(repo
+        .write_state(7, "https://github.com/example/project/pull/7", &state)
+        .is_err());
 }
 
 #[test]
@@ -4504,7 +4507,7 @@ if [ "$1" = pr ] && [ "$2" = list ]; then
   exit 0
 fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 7 ]; then
-  printf '%s\n' '{"state":"MERGED"}'
+  printf '%s\n' '{"state":"MERGED","url":"https://github.com/example/project/pull/7"}'
   exit 0
 fi
 if [ "$1" = api ] && [ "$2" = user ]; then
@@ -4562,6 +4565,224 @@ exit 64
             .any(|line| line.starts_with("api -X DELETE ")),
         "the test must reach the DELETE path"
     );
+}
+
+/// A state comment spar wrote as `login`, as GitHub lists it.
+#[cfg(unix)]
+fn state_comment(id: i64, login: &str, state: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "user": {"login": login},
+        "body": format!("{}\n{state}\n-->", spar::repo::STATE_MARKER),
+    })
+}
+
+/// PR #43 of an Enterprise checkout, with github.com as gh's default host.
+/// Each host holds a state comment spar wrote as the account gh is signed in
+/// as there: #77 on Enterprise, saying `ghe_state`, and #99 on github.com's
+/// example/project #43, a public mirror, at the same head and a later round. The pull request is open, but reads
+/// as closed when only its state is asked, as cleanup asks.
+/// Agents a and b both fail. Returns the config, the gh directory and the gh
+/// log.
+#[cfg(unix)]
+fn enterprise_state_fixture(
+    fx: &Fixture,
+    ghe_state: serde_json::Value,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let ghe = fx.dir.join("ghe-comments.json");
+    let mirror = fx.dir.join("mirror-comments.json");
+    let mirrored = serde_json::json!({
+        "version": 2, "checkpoint": 9, "round": 5, "next_actor": "a",
+        "status": "pending", "pr_head": ghe_state.get("pr_head").cloned().unwrap_or_else(|| "".into()),
+    });
+    std::fs::write(
+        &ghe,
+        serde_json::json!([state_comment(77, "ghe-bot", ghe_state)]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &mirror,
+        serde_json::json!([state_comment(99, "public-bot", mirrored)]).to_string(),
+    )
+    .unwrap();
+    let bin = fx.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.dir.join("gh.log");
+    executable(
+        &bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
+  "pr list --state all "*) printf '%s\n' '[{{"number":43}}]' ;;
+  "pr view 43 --json state"|"pr view 43 --json state,url") printf '%s\n' '{{"state":"CLOSED","url":"https://ghe.example.com/example/project/pull/43"}}' ;;
+  "pr view 43 "*) printf '%s\n' '{{"number":43,"url":"https://ghe.example.com/example/project/pull/43","title":"Enterprise PR","body":"","headRefName":"feature","baseRefName":"main","state":"OPEN","closingIssuesReferences":[],"isCrossRepository":false}}' ;;
+  "api user --hostname ghe.example.com --jq .login") printf 'ghe-bot\n' ;;
+  "api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com") cat '{ghe}' ;;
+  "api user --jq .login") printf 'public-bot\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/43/comments") cat '{mirror}' ;;
+  "api "*) printf 'pr\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            log = log.display(),
+            ghe = ghe.display(),
+            mirror = mirror.display(),
+        ),
+    );
+    let failing = bin.join("agent");
+    executable(&failing, "#!/bin/sh\nexit 1\n");
+    let config = fx.dir.join("spar.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[agents.a]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [agents.b]\ncommand = [{0:?}, \"{{prompt}}\"]\n\
+             [loop]\nmax_rounds = 1\nkeep_worktrees = true\nstate_store = \"pr\"\n\
+             [style]\npr_comments = \"none\"\n",
+            failing.display().to_string()
+        ),
+    )
+    .unwrap();
+    (config, bin, log)
+}
+
+/// Saving resumes from, and replaces, the Enterprise pull request's own
+/// state. The mirror's comment used to be read and patched, which published
+/// the Enterprise checkpoint on github.com.
+#[cfg(unix)]
+#[test]
+fn enterprise_pr_state_is_saved_on_its_own_pull_request() {
+    let fx = repo("enterprise-pr-state-save");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "needs review\n", "Add the change");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let saved = serde_json::json!({
+        "version": 2, "checkpoint": 3, "round": 1, "next_actor": "b",
+        "status": "pending", "pr_head": head,
+    });
+    let (config, bin, log) = enterprise_state_fixture(&fx, saved);
+
+    let (_, out, err) = spar_with_path(
+        &[
+            "resume",
+            "43",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    let said = format!("{out}{err}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        said.contains("PR #43: resuming at round 2"),
+        "{said}\n{calls}"
+    );
+    assert!(
+        calls.lines().any(|line| line
+            .starts_with("api -X PATCH repos/example/project/issues/comments/77 --hostname ghe.example.com -f body=")),
+        "{calls}"
+    );
+    assert!(!calls.contains("comments/99"), "{calls}");
+    assert!(!calls.contains("pr comment"), "{calls}");
+}
+
+/// Resume stops when the state comment cannot be read. Starting fresh would
+/// let the first save replace that state once the comments read again.
+#[cfg(unix)]
+#[test]
+fn resume_stops_when_the_pr_state_cannot_be_read() {
+    let fx = repo("enterprise-pr-state-read-failure");
+    git(&fx.work, &["checkout", "-q", "-b", "feature"]);
+    commit(&fx.work, "feature.txt", "needs review\n", "Add the change");
+    git(&fx.work, &["push", "-q", "-u", "origin", "feature"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fx.work, &["checkout", "-q", "main"]);
+    let saved = serde_json::json!({
+        "version": 2, "checkpoint": 3, "round": 5, "next_actor": "b",
+        "status": "pending", "pr_head": head,
+    });
+    let (config, bin, log) = enterprise_state_fixture(&fx, saved);
+    let real = bin.join("gh-real");
+    std::fs::rename(bin.join("gh"), &real).unwrap();
+    executable(
+        &bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$*" = "api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com" ] && [ ! -e '{once}' ]; then
+  : > '{once}'
+  printf 'HTTP 503\n' >&2
+  exit 1
+fi
+exec '{real}' "$@"
+"#,
+            once = fx.dir.join("failed-once").display(),
+            real = real.display(),
+        ),
+    );
+
+    let (_, out, err) = spar_with_path(
+        &[
+            "resume",
+            "43",
+            "--config",
+            config.to_str().unwrap(),
+            "--repo",
+            fx.work.to_str().unwrap(),
+        ],
+        &fx.dir,
+        &bin,
+    );
+
+    let said = format!("{out}{err}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(said.contains("PR #43 failed"), "{said}\n{calls}");
+    assert!(!said.contains("starting fresh"), "{said}");
+    assert!(!calls.contains("PATCH"), "{calls}");
+    assert!(!calls.contains("POST"), "{calls}");
+}
+
+/// Cleanup deletes the closed Enterprise pull request's state comment, and
+/// leaves the mirror's alone.
+#[cfg(unix)]
+#[test]
+fn enterprise_pr_state_is_cleaned_on_its_own_pull_request() {
+    let fx = repo("enterprise-pr-state-clean");
+    let saved = serde_json::json!({
+        "version": 2, "round": 1, "next_actor": "b", "status": "approved",
+    });
+    let (config, bin, log) = enterprise_state_fixture(&fx, saved);
+
+    let (ok, out, err) = spar_with_path(
+        &[
+            "clean",
+            "--repo",
+            fx.work.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--pr-state",
+        ],
+        &fx.work,
+        &bin,
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(ok, "{out}\n{err}\n{calls}");
+    assert!(out.contains("removed state comment on PR #43"), "{out}");
+    let deletes: Vec<&str> = calls.lines().filter(|l| l.contains("DELETE")).collect();
+    assert_eq!(
+        vec!["api -X DELETE repos/example/project/issues/comments/77 --hostname ghe.example.com --silent"],
+        deletes,
+        "{calls}"
+    );
+    assert!(!calls.contains("comments/99"), "{calls}");
 }
 
 // ---------------------------------------------------------------------------

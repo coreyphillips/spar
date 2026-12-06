@@ -377,6 +377,23 @@ fn hold(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], read
         log!("PR #{}: dry run, nothing to record", read.number);
         return;
     }
+    // A queue entry cannot name the dependency, so filing it would put it here.
+    let (left_out, picked): (Vec<usize>, Vec<usize>) = picked
+        .into_iter()
+        .partition(|&i| judged[i].finding.upstream.is_some() && crate::upstream::enabled(cfg));
+    if !left_out.is_empty() {
+        log!(
+            "PR #{}: {} finding{} traced into a dependency left out of the draft. A run \
+             without --dry-run records {} with the dependency.",
+            read.number,
+            left_out.len(),
+            plural(left_out.len()),
+            if left_out.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if picked.is_empty() {
+        return;
+    }
     let mut queue = String::new();
     for &i in &picked {
         let j = &judged[i];

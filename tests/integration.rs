@@ -9679,6 +9679,33 @@ fn a_defect_in_a_sibling_project_is_filed_on_its_tracker() {
     );
 }
 
+/// A dry run's draft cannot say which project a finding belongs to, and
+/// `spar followup --file` would file it here, so one traced into a dependency
+/// stays out of it.
+#[test]
+#[cfg(unix)]
+fn a_dry_run_leaves_a_dependency_s_defect_out_of_its_draft() {
+    let fx = repo("upstreamdry");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5", "--dry-run"],
+        &upstream_review("git+https://github.com/stranger/headerlib.git"),
+        &upstream_gh(&m),
+        &[],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    assert!(
+        out.contains("1 finding traced into a dependency left out of the draft"),
+        "{out}"
+    );
+    let draft = fx.work.join(".spar").join("reviews").join("merged-5.md");
+    assert!(!draft.exists());
+}
+
 /// The owner rule asks GitHub first. A sibling you cannot push to, which is
 /// every sibling on an organisation you only contribute to, is noted rather
 /// than filed on.

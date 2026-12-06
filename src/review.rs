@@ -3553,7 +3553,8 @@ fn settle_upstream(
     }
 }
 
-/// Record with the dependency every in scope finding traced into one.
+/// Record with the dependency every in scope blocking finding traced into one.
+/// `file_nonblocking` records the others, in place of a follow-up here.
 ///
 /// The finding still runs its course here, since this pull request may have to
 /// work around it, but the fix that lasts is the dependency's, and only its
@@ -3568,7 +3569,7 @@ fn record_in_scope_upstream(
 ) {
     for finding in findings
         .iter()
-        .filter(|f| f.in_scope && f.upstream.is_some())
+        .filter(|f| f.in_scope && f.severity == Severity::Blocking && f.upstream.is_some())
     {
         let body = issue_report(finding);
         record_upstream(repo, finding, &body, subject, state, cfg);
@@ -3617,6 +3618,14 @@ fn file_nonblocking(
 ) {
     for finding in findings {
         if !finding.in_scope || finding.severity == Severity::Blocking {
+            continue;
+        }
+        let report = issue_report(finding);
+        if let Some(recorded) = record_upstream(repo, finding, &report, subject, state, cfg) {
+            if finding.severity == Severity::NonBlocking {
+                let stable = unique_stable_finding(findings, finding);
+                settle_upstream(state, finding, &recorded, stable);
+            }
             continue;
         }
         let should_file = match finding.severity {

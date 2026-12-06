@@ -525,6 +525,10 @@ pub(crate) fn corroborate(by_agent: &[(String, Vec<Finding>)]) -> Vec<Judged> {
                     // Both reached it independently. Keep the graver severity:
                     // one reviewer calling it blocking is a reason to look.
                     existing.finding.severity = existing.finding.severity.graver(finding.severity);
+                    // Either one tracing it into a dependency is enough.
+                    if existing.finding.upstream.is_none() {
+                        existing.finding.upstream = finding.upstream;
+                    }
                     existing.standing = Standing::Corroborated;
                     existing.raised_by = format!("{} and {name}", existing.raised_by);
                 }
@@ -2665,6 +2669,28 @@ mod tests {
 
         assert_eq!(1, judged.len());
         assert_eq!(Standing::Corroborated, judged[0].standing);
+    }
+
+    #[test]
+    fn either_reviewer_tracing_a_point_into_a_dependency_is_kept() {
+        let mut traced = finding("blocking", "Parser drops a header", "src/net.rs");
+        traced.upstream = Some(crate::model::Upstream {
+            package: "headerlib".into(),
+            repository: "stranger/headerlib".into(),
+            version: "2.1.0".into(),
+        });
+        let judged = corroborate(&[
+            from(
+                "first",
+                vec![finding("blocking", "Parser drops a header", "src/net.rs")],
+            ),
+            from("second", vec![traced]),
+        ]);
+        assert_eq!(1, judged.len());
+        assert_eq!(
+            "headerlib",
+            judged[0].finding.upstream.as_ref().unwrap().package
+        );
     }
 
     #[test]

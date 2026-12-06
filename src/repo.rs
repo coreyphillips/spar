@@ -6953,6 +6953,20 @@ impl Repo {
     /// reads the hundred newest issues, and on a project somebody else runs
     /// those are unlikely to include the one being looked for.
     pub fn search_issues_in(&self, target: &str, title: &str) -> Result<Vec<ExistingIssue>> {
+        let query: String = title
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | '\n' | '\r'))
+            .take(120)
+            .collect();
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.issues_in(target, &["--search", query.trim()])
+    }
+
+    /// The hundred newest issues on another repository, open and closed, or
+    /// those `search` finds there.
+    fn issues_in(&self, target: &str, search: &[&str]) -> Result<Vec<ExistingIssue>> {
         #[derive(Deserialize)]
         struct Row {
             number: i64,
@@ -6965,30 +6979,14 @@ impl Repo {
             #[serde(default)]
             state: String,
         }
-        let query: String = title
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\'' | '\n' | '\r'))
-            .take(120)
-            .collect();
-        if query.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let text = self.gh(&[
-            "issue",
-            "list",
-            "--repo",
-            target,
-            "--state",
-            "all",
-            "--limit",
-            "100",
-            "--search",
-            query.trim(),
-            "--json",
-            "number,title,url,body,state",
-        ])?;
+        let mut args = vec![
+            "issue", "list", "--repo", target, "--state", "all", "--limit", "100",
+        ];
+        args.extend_from_slice(search);
+        args.extend_from_slice(&["--json", "number,title,url,body,state"]);
+        let text = self.gh(&args)?;
         let rows: Vec<Row> = serde_json::from_str(text.trim())
-            .map_err(|e| spar_err!("unexpected issue search on {target} for {title:?}: {e}"))?;
+            .map_err(|e| spar_err!("unexpected issue list on {target}: {e}"))?;
         Ok(rows
             .into_iter()
             .map(|row| ExistingIssue {
@@ -7005,7 +7003,9 @@ impl Repo {
     /// given, so clean them first.
     ///
     /// A creation gh reports as failed, or as succeeded without a URL, is
-    /// looked for before it is called either, the way one here is.
+    /// looked for before it is called either, the way one here is. It is looked
+    /// for among the newest issues rather than by search, since search indexes
+    /// a new issue only after a delay and would call a landed one failed.
     pub fn create_issue_in(&self, target: &str, title: &str, body: &str) -> Result<String> {
         let created = self.gh(&[
             "issue", "create", "--repo", target, "--title", title, "--body", body,
@@ -7013,7 +7013,7 @@ impl Repo {
         let result = match created {
             Ok(url) if issue_url_has_number(&url) => Ok(url.trim().to_string()),
             created => {
-                let found = self.search_issues_in(target, title).map(|rows| {
+                let found = self.issues_in(target, &[]).map(|rows| {
                     rows.into_iter()
                         .find(|row| row.open && row.title == title && row.body == body)
                 });

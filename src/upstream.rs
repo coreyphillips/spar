@@ -205,15 +205,20 @@ fn route(
     ))
 }
 
-/// This repository, as GitHub names it. `None` when gh cannot say, which
-/// costs only the owner rule: a listed project is still filed on.
+/// This repository, as GitHub names it. `None` when gh cannot say which
+/// repository or host this is, which costs only the owner rule: a listed
+/// project is still filed on. Guessing the host would let an Enterprise
+/// checkout file on a same-named owner on github.com.
 fn here(repo: &Repo) -> Option<Target> {
     let mut here = Target::parse(&repo.repo_name()?)?;
-    here.host = Some(
-        repo.github_host()
-            .map_or(DEFAULT_HOST.to_string(), |h| h.to_ascii_lowercase()),
-    );
+    here.host = Some(repo.github_host().ok()?.to_ascii_lowercase());
     Some(here)
+}
+
+/// Whether a defect traced into a dependency goes anywhere but this
+/// repository's own follow-ups.
+pub fn enabled(cfg: &Config) -> bool {
+    cfg.loop_cfg.upstream != Mode::Off && cfg.loop_cfg.followups != Followups::None
 }
 
 /// Record a defect in a dependency's own code with that project.
@@ -235,7 +240,7 @@ pub fn record(
     found: &str,
     state: &mut IssueRun,
 ) -> Option<Followup> {
-    if cfg.loop_cfg.upstream == Mode::Off || cfg.loop_cfg.followups == Followups::None {
+    if !enabled(cfg) {
         return None;
     }
     let here = here(repo);

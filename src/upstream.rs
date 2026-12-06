@@ -224,24 +224,31 @@ fn here(repo: &Repo) -> Option<Target> {
 /// Whether everyone who can see `target` can already see this repository, by
 /// GitHub's visibility. The owner rule files without being asked to, so it
 /// must not carry a private repository's paths and commits onto a public
-/// tracker. False when either answer is missing.
+/// tracker. A private repository's readers are its own collaborators, so only
+/// a public one is sure to cover them. False when either answer is missing.
 fn no_wider_than_here(repo: &Repo, here: Option<&Target>, target: &Target) -> bool {
-    let reach = |t: &Target| match repo.visibility_of(t.host(), &t.owner, &t.name).as_str() {
-        "private" => Some(0),
-        "internal" => Some(1),
-        "public" => Some(2),
-        _ => None,
+    let Some(here) = here else {
+        return false;
     };
-    match (here.and_then(reach), reach(target)) {
-        (Some(here), Some(target)) => target <= here,
-        _ => false,
-    }
+    let visibility = |t: &Target| repo.visibility_of(t.host(), &t.owner, &t.name);
+    matches!(
+        (visibility(here).as_str(), visibility(target).as_str()),
+        ("public", "public" | "internal" | "private") | ("internal", "internal")
+    )
 }
 
 /// Whether a defect traced into a dependency goes anywhere but this
 /// repository's own follow-ups.
 pub fn enabled(cfg: &Config) -> bool {
     cfg.loop_cfg.upstream != Mode::Off && cfg.loop_cfg.followups != Followups::None
+}
+
+/// Whether `record` would take this defect away from this repository's own
+/// follow-ups, for a dry run that records nothing.
+pub fn elsewhere(repo: &Repo, cfg: &Config, upstream: &Upstream) -> bool {
+    enabled(cfg)
+        && !Target::parse(&upstream.repository)
+            .is_some_and(|t| here(repo).is_some_and(|here| t.same_as(&here)))
 }
 
 /// Record a defect in a dependency's own code with that project.

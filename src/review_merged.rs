@@ -378,9 +378,13 @@ fn hold(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], read
         return;
     }
     // A queue entry cannot name the dependency, so filing it would put it here.
-    let (left_out, picked): (Vec<usize>, Vec<usize>) = picked
-        .into_iter()
-        .partition(|&i| judged[i].finding.upstream.is_some() && crate::upstream::enabled(cfg));
+    let (left_out, picked): (Vec<usize>, Vec<usize>) = picked.into_iter().partition(|&i| {
+        judged[i]
+            .finding
+            .upstream
+            .as_ref()
+            .is_some_and(|u| crate::upstream::elsewhere(repo, cfg, u))
+    });
     if !left_out.is_empty() {
         log!(
             "PR #{}: {} finding{} traced into a dependency left out of the draft. A run \
@@ -394,7 +398,15 @@ fn hold(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], read
     if picked.is_empty() {
         // An earlier dry run's draft may hold these as findings here, and
         // replaying it would file them on this repository.
-        let _ = std::fs::remove_file(repo.merged_review_draft_path(read.number));
+        let path = repo.merged_review_draft_path(read.number);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                logwarn!(
+                    "could not remove {}, so do not file it: {e}",
+                    path.display()
+                );
+            }
+        }
         return;
     }
     let mut queue = String::new();

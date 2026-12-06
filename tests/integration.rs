@@ -9587,7 +9587,7 @@ fn upstream_gh(m: &Merged) -> String {
         r#"  "repo view") printf '%s\n' 'example/project' ;;
   "api repos/example/project") printf '%s\n' "${SPAR_FAKE_VISIBILITY:-public}" ;;
   "api repos/example/widget") case "$*" in
-      *.visibility) printf 'public\n' ;;
+      *.visibility) printf '%s\n' "${SPAR_FAKE_SIBLING_VISIBILITY:-public}" ;;
       *) printf '%s\n' "${SPAR_FAKE_PUSH:-true}" ;;
     esac ;;
   "issue list") printf '%s\n' '[]' ;;
@@ -9752,6 +9752,34 @@ fn a_private_checkout_notes_rather_than_files_on_a_public_sibling() {
         &upstream_review("https://github.com/example/widget"),
         &upstream_gh(&m),
         &[("SPAR_FAKE_VISIBILITY", "private")],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    let notes = std::fs::read_to_string(fx.work.join(".spar").join("upstream.md")).unwrap();
+    assert!(
+        notes.contains("may be seen by people who cannot see this repository"),
+        "{notes}"
+    );
+}
+
+/// Each private repository has its own collaborators, so a private sibling is
+/// not taken to share this private checkout's readers.
+#[test]
+#[cfg(unix)]
+fn a_private_checkout_notes_rather_than_files_on_a_private_sibling() {
+    let fx = repo("upstreamprivatesibling");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        &upstream_review("https://github.com/example/widget"),
+        &upstream_gh(&m),
+        &[
+            ("SPAR_FAKE_VISIBILITY", "private"),
+            ("SPAR_FAKE_SIBLING_VISIBILITY", "private"),
+        ],
     );
 
     assert!(ok, "{out}");

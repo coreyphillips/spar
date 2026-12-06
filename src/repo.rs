@@ -7015,7 +7015,7 @@ impl Repo {
             created => {
                 let found = self.issues_in(target, &[]).map(|rows| {
                     rows.into_iter()
-                        .find(|row| row.open && row.title == title && row.body == body)
+                        .find(|row| row.title == title && row.body == body)
                 });
                 reconcile_issue_creation(title, created, found)
             }
@@ -7038,6 +7038,15 @@ impl Repo {
         ])
         .trim()
             == "true"
+    }
+
+    /// `public`, `internal` or `private`, as GitHub says a repository on
+    /// `host` is seen, or whatever else it answers. Empty when it cannot say.
+    pub fn visibility_of(&self, host: &str, owner: &str, name: &str) -> String {
+        let path = format!("repos/{owner}/{name}");
+        self.gh_try(&["api", &path, "--hostname", host, "--jq", ".visibility"])
+            .trim()
+            .to_ascii_lowercase()
     }
 }
 

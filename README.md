@@ -874,7 +874,9 @@ Where it goes depends on who maintains the dependency:
 The push check is what keeps the owner rule safe. On a checkout of a large
 organisation's repository you only contribute to, every sibling project shares
 the owner, and none of them is yours to file on. GitHub saying you cannot push
-there means a note instead.
+there means a note instead. So does a sibling more widely visible than this
+repository, such as a public one beside a private checkout, since the report
+describes this repository's code.
 
 An issue filed on another project names this repository in every reference, so
 "found while working on #42" reads `owner/name#42` there and links back here

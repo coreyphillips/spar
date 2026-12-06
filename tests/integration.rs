@@ -9578,12 +9578,18 @@ fn upstream_review(repository: &str) -> String {
 
 /// `merged_gh`, in a checkout of example/project, answering for a sibling
 /// project example/widget: whether you can push there, from
-/// `$SPAR_FAKE_PUSH`, an empty search, and the issue it files.
+/// `$SPAR_FAKE_PUSH`, how widely each is seen, public unless
+/// `$SPAR_FAKE_VISIBILITY` says otherwise for example/project, an empty
+/// search, and the issue it files.
 fn upstream_gh(m: &Merged) -> String {
     merged_gh(5, "MERGED", &m.seed, &m.head, &m.merge).replace(
         "  *) printf 'unexpected gh call",
         r#"  "repo view") printf '%s\n' 'example/project' ;;
-  "api repos/example/widget") printf '%s\n' "${SPAR_FAKE_PUSH:-true}" ;;
+  "api repos/example/project") printf '%s\n' "${SPAR_FAKE_VISIBILITY:-public}" ;;
+  "api repos/example/widget") case "$*" in
+      *.visibility) printf 'public\n' ;;
+      *) printf '%s\n' "${SPAR_FAKE_PUSH:-true}" ;;
+    esac ;;
   "issue list") printf '%s\n' '[]' ;;
   "issue create") printf '%s\n' 'https://github.com/example/widget/issues/12' ;;
   *) printf 'unexpected gh call"#,
@@ -9728,6 +9734,31 @@ fn a_sibling_project_you_cannot_push_to_is_noted_rather_than_filed_on() {
     let notes = std::fs::read_to_string(fx.work.join(".spar").join("upstream.md")).unwrap();
     assert!(
         notes.contains("GitHub did not say you can push to it"),
+        "{notes}"
+    );
+}
+
+/// A report names this repository's code, so the owner rule does not carry
+/// one from a private checkout onto a public sibling's tracker.
+#[test]
+#[cfg(unix)]
+fn a_private_checkout_notes_rather_than_files_on_a_public_sibling() {
+    let fx = repo("upstreamprivate");
+    let m = squash_merged(&fx);
+
+    let (ok, out, log) = merged_run(
+        &fx,
+        &["5"],
+        &upstream_review("https://github.com/example/widget"),
+        &upstream_gh(&m),
+        &[("SPAR_FAKE_VISIBILITY", "private")],
+    );
+
+    assert!(ok, "{out}");
+    assert!(!wrote_to_github(&log), "{log}");
+    let notes = std::fs::read_to_string(fx.work.join(".spar").join("upstream.md")).unwrap();
+    assert!(
+        notes.contains("may be seen by people who cannot see this repository"),
         "{notes}"
     );
 }

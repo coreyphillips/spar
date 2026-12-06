@@ -209,10 +209,33 @@ fn route(
 /// repository or host this is, which costs only the owner rule: a listed
 /// project is still filed on. Guessing the host would let an Enterprise
 /// checkout file on a same-named owner on github.com.
+///
+/// `GH_REPO` names it first, as it does for `github_host` and every write:
+/// `gh repo view` ignores it, and would answer with the checkout's remote.
 fn here(repo: &Repo) -> Option<Target> {
-    let mut here = Target::parse(&repo.repo_name()?)?;
+    let named = std::env::var("GH_REPO")
+        .ok()
+        .filter(|n| !n.trim().is_empty());
+    let mut here = Target::parse(&named.or_else(|| repo.repo_name())?)?;
     here.host = Some(repo.github_host().ok()?.to_ascii_lowercase());
     Some(here)
+}
+
+/// Whether everyone who can see `target` can already see this repository, by
+/// GitHub's visibility. The owner rule files without being asked to, so it
+/// must not carry a private repository's paths and commits onto a public
+/// tracker. False when either answer is missing.
+fn no_wider_than_here(repo: &Repo, here: Option<&Target>, target: &Target) -> bool {
+    let reach = |t: &Target| match repo.visibility_of(t.host(), &t.owner, &t.name).as_str() {
+        "private" => Some(0),
+        "internal" => Some(1),
+        "public" => Some(2),
+        _ => None,
+    };
+    match (here.and_then(reach), reach(target)) {
+        (Some(here), Some(target)) => target <= here,
+        _ => false,
+    }
 }
 
 /// Whether a defect traced into a dependency goes anywhere but this
@@ -268,6 +291,12 @@ pub fn record(
         ));
     }
     let route = match route {
+        Route::FileIfPush(t) if !no_wider_than_here(repo, here.as_ref(), &t) => {
+            Route::Note(format!(
+                "{} may be seen by people who cannot see this repository",
+                t.slug()
+            ))
+        }
         Route::FileIfPush(t) if repo.can_push_to(t.host(), &t.owner, &t.name) => Route::File(t),
         Route::FileIfPush(t) => Route::Note(format!(
             "{} is under this repository's owner, but GitHub did not say you can push to it",

@@ -3070,11 +3070,21 @@ fn apply_dispositions(
                     .clone()
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| d.reasoning.clone());
-                let recorded = file_followup(repo, &new_title, &new_body, subject, cfg, state);
-                if let Some(url) = recorded.url() {
-                    state.filed.push(url.to_string());
-                    filed.push(url.to_string());
-                }
+                // A point traced into a dependency was already recorded there,
+                // and an issue number on that project must not join a wave here.
+                let body = issue_report(source);
+                let recorded = match record_upstream(repo, source, &body, subject, state, cfg) {
+                    Some(recorded) => recorded,
+                    None => {
+                        let recorded =
+                            file_followup(repo, &new_title, &new_body, subject, cfg, state);
+                        if let Some(url) = recorded.url() {
+                            state.filed.push(url.to_string());
+                            filed.push(url.to_string());
+                        }
+                        recorded
+                    }
+                };
                 // Settled like a refutation, because it ends the same way: the
                 // code will not change for this point on this branch. Without
                 // the entry the reviewer keeping the PR raises it again next
@@ -3830,6 +3840,7 @@ fn outcome_comment_with_unread(
             let criteria = criteria_rulings(state, style);
             if state.disputes.is_empty()
                 && state.filed.is_empty()
+                && state.upstream.is_empty()
                 && state.noted.is_empty()
                 && criteria.is_none()
             {
@@ -4694,6 +4705,12 @@ fn apply_optional_dispositions(
                 forget_noted(state, finding, unique);
             }
             Action::FiledIssue => {
+                let report = issue_report(finding);
+                if let Some(recorded) = record_upstream(repo, finding, &report, subject, state, cfg)
+                {
+                    settle_upstream(state, finding, &recorded, unique);
+                    continue;
+                }
                 let title = disposition
                     .new_issue_title
                     .clone()

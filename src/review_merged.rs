@@ -392,6 +392,9 @@ fn hold(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], read
         );
     }
     if picked.is_empty() {
+        // An earlier dry run's draft may hold these as findings here, and
+        // replaying it would file them on this repository.
+        let _ = std::fs::remove_file(repo.merged_review_draft_path(read.number));
         return;
     }
     let mut queue = String::new();

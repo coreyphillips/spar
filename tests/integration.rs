@@ -12210,7 +12210,9 @@ esac"#
 fn listen_answers_an_enterprise_issue_mention_from_that_host() {
     let l = Listening::new("listenghanswer", ANSWER_DRAFT, ANSWER_CHECK, "");
     let row = asking_issue(&l);
-    let row = std::fs::read_to_string(row).unwrap();
+    let row = std::fs::read_to_string(row)
+        .unwrap()
+        .replace("https://github.com/", "https://ghe.example.com/");
     l.with_gh(&format!(
         r#"set -eu
 printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
@@ -12223,7 +12225,8 @@ case "$*" in
     printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n'
     printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"Issue 42","url":"https://ghe.example.com/api/v3/repos/example/project/issues/42","latest_comment_url":null,"type":"Issue"}}}}]' ;;
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname ghe.example.com") printf '%s\n' '{row}' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com"|\
+  "api --paginate repos/example/project/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
   "api graphql "*filterBy*" --hostname ghe.example.com") printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
   *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
   "api user --jq .login") printf 'someone-else\n' ;;

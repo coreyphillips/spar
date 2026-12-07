@@ -10993,7 +10993,7 @@ pub(crate) fn pr_home(url: &str, number: i64) -> Option<PrHome<'_>> {
 /// `.../issues/{number}`, or its repository's, `https://host/owner/name`.
 /// GitHub numbers a repository's pull requests and issues from one sequence,
 /// so either way the repository and number name one item.
-fn item_home<'a>(url: &'a str, number: i64, what: &str) -> Result<PrHome<'a>> {
+pub(crate) fn item_home<'a>(url: &'a str, number: i64, what: &str) -> Result<PrHome<'a>> {
     let found = (|| {
         let mut parts = url.trim().split_once("://")?.1.split('/');
         let mut next = || parts.next().filter(|part| !part.is_empty());

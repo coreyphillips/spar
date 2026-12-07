@@ -28,7 +28,7 @@ use crate::model::{
     AnswerCheckDoc, AnswerDoc, AnswerRecord, IssueRun, Question, QuestionCheck, QuestionKind,
     Status,
 };
-use crate::repo::Repo;
+use crate::repo::{item_home, Repo};
 use crate::style::{self, Style};
 use crate::template::fill;
 use crate::{bail, log, logdim, logwarn, schema, spar_err};
@@ -587,11 +587,13 @@ fn inner(
         state.pr = Some(url.clone());
     }
 
-    // On the checkout's host, where the answer is posted.
+    // On the checkout's host, where the answer is posted. The thread is read
+    // from the issue's own repository, which names the saved draft, so a
+    // remote changed since the issue was read cannot supply its text.
     let host = repo.github_host()?;
     let viewer = repo.viewer_login_here()?;
     let in_team = |team: &str| repo.team_has_member(team, &viewer);
-    let thread = repo.issue_comments(number, host)?;
+    let thread = repo.issue_comments_at(number, &item_home(&url, number, "thread")?)?;
     let mut record = read_record(repo, number);
     let mentions = open_mentions(&issue, &thread, &viewer, &in_team, &record, mode.again);
 

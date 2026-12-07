@@ -8550,7 +8550,7 @@ const ENTERPRISE_POST_GH: &str = r##"set -eu
 printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
 case "$*" in
   "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
-  "api --paginate repos/{owner}/{repo}/issues/43/comments --hostname ghe.example.com")
+  "api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com")
     if [ -f "$SPAR_FAKE_COMMENT_LANDED" ]; then
       printf '%s\n' '[{"body":"review landed\n\n<!-- spar:comment -->","html_url":"https://ghe.example.com/example/project/pull/43#issuecomment-7"}]'
     else
@@ -8563,7 +8563,7 @@ case "$*" in
     else
       printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1
     fi ;;
-  "pr comment 43 --body "*)
+  "pr comment https://ghe.example.com/example/project/pull/43 --body "*)
     if [ "${SPAR_FAKE_POST_LANDS:-1}" = 1 ]; then : > "$SPAR_FAKE_COMMENT_LANDED"; fi
     if [ "${SPAR_FAKE_POST_FAILS:-}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     printf 'https://ghe.example.com/example/project/pull/43#issuecomment-7\n' ;;
@@ -8639,7 +8639,8 @@ fn post_puts_a_saved_enterprise_review_up_after_reading_that_host() {
         1,
         calls
             .iter()
-            .filter(|c| c.starts_with("pr comment 43 --body"))
+            .filter(|c| c
+                .starts_with("pr comment https://ghe.example.com/example/project/pull/43 --body"))
             .count(),
         "{calls:#?}"
     );
@@ -10674,10 +10675,10 @@ case "$*" in
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname github.com")
     if [ -f "${{SPAR_FAKE_ISSUE_ROW:-/nonexistent}}" ]; then cat "$SPAR_FAKE_ISSUE_ROW"
     else printf '%s\n' '{{"number":42,"title":"Retry smarter","state":"open","html_url":"https://github.com/example/project/issues/42","user":{{"login":"bob","type":"User"}},"author_association":"NONE","body":"please","created_at":"2026-10-20T09:00:00Z"}}'; fi ;;
-  "issue comment 42 "*) : ;;
+  "issue comment 42 "*|"issue comment https://github.com/example/project/issues/42 "*) : ;;
   "issue view 42 "*) printf '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"%s","url":"https://github.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}\n' "${{SPAR_FAKE_ISSUE_STATE:-OPEN}}" ;;
   "api repos/{{owner}}/{{repo}}/compare/"*) printf '3\n' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com")
+  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com"|"api --paginate repos/example/project/issues/42/comments --hostname github.com")
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     if [ "${{SPAR_FAKE_COMMENTS_PAGE_FAILS:-}}" = 1 ] || {{ [ "${{SPAR_FAKE_NOTE_FAILS:-}}" = 1 ] && grep -q '^pr comment ' "$SPAR_FAKE_GH_LOG"; }}; then
       printf '%s\n' '[{{"id":1,"body":"private review feedback","user":{{"login":"alice","type":"User"}},"author_association":"OWNER","created_at":"2026-10-20T10:00:00Z"}}]'
@@ -12261,7 +12262,9 @@ esac"#
 fn enterprise_drafted_answer(tag: &str) -> Listening {
     let l = Listening::new(tag, ANSWER_DRAFT, ANSWER_CHECK, "");
     let row = asking_issue(&l);
-    let row = std::fs::read_to_string(row).unwrap();
+    let row = std::fs::read_to_string(row)
+        .unwrap()
+        .replace("https://github.com/", "https://ghe.example.com/");
     l.with_gh(&format!(
         r#"set -eu
 printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
@@ -12274,7 +12277,8 @@ case "$*" in
     printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n'
     printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"Issue 42","url":"https://ghe.example.com/api/v3/repos/example/project/issues/42","latest_comment_url":null,"type":"Issue"}}}}]' ;;
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname ghe.example.com") printf '%s\n' '{row}' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com"|\
+  "api --paginate repos/example/project/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
   "api graphql "*filterBy*" --hostname ghe.example.com") printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
   *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
   "api user --jq .login") printf 'someone-else\n' ;;
@@ -12282,7 +12286,7 @@ case "$*" in
   "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
   "issue view 42 "*) printf '%s\n' '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"OPEN","url":"https://ghe.example.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}' ;;
   "pr list "*) printf '[]\n' ;;
-  "issue comment 42 "*)
+  "issue comment https://ghe.example.com/example/project/issues/42 "*)
     if [ "${{SPAR_FAKE_POST_FAILS:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi ;;
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
 esac"#
@@ -12313,9 +12317,12 @@ fn post_puts_a_drafted_enterprise_answer_up_after_reading_that_host() {
 
     assert!(ok, "{out}\n{calls:#?}");
     assert!(out.contains("posted to #42"), "{out}");
-    let reads: Vec<&String> = calls.iter().filter(|c| c.contains("issues/42")).collect();
+    let reads: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.starts_with("api ") && c.contains("issues/42"))
+        .collect();
     assert_eq!(
-        vec!["api --paginate repos/{owner}/{repo}/issues/42/comments --hostname ghe.example.com"],
+        vec!["api --paginate repos/example/project/issues/42/comments --hostname ghe.example.com"],
         reads,
         "{calls:#?}"
     );
@@ -12323,7 +12330,9 @@ fn post_puts_a_drafted_enterprise_answer_up_after_reading_that_host() {
         1,
         calls
             .iter()
-            .filter(|c| c.starts_with("issue comment 42 --body"))
+            .filter(|c| c.starts_with(
+                "issue comment https://ghe.example.com/example/project/issues/42 --body"
+            ))
             .count(),
         "{calls:#?}"
     );
@@ -12342,7 +12351,10 @@ fn post_reads_a_failed_enterprise_answer_back_from_that_host() {
     assert!(out.contains("could not post to #42"), "{out}");
     assert!(out.contains("HTTP 502: Bad Gateway"), "{out}");
     assert!(!out.contains("could not be verified"), "{out}");
-    let reads: Vec<&String> = calls.iter().filter(|c| c.contains("issues/42")).collect();
+    let reads: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.starts_with("api ") && c.contains("issues/42"))
+        .collect();
     assert_eq!(2, reads.len(), "{calls:#?}");
     for read in reads {
         assert!(
@@ -13096,7 +13108,7 @@ fn answer_dry_run_posts_nothing_and_post_puts_it_on_the_issue() {
     assert_eq!(
         1,
         log.lines()
-            .filter(|c| c.starts_with("issue comment 42"))
+            .filter(|c| c.starts_with("issue comment https://github.com/example/project/issues/42"))
             .count(),
         "{log}"
     );
@@ -13108,6 +13120,40 @@ fn answer_dry_run_posts_nothing_and_post_puts_it_on_the_issue() {
     assert_eq!(2, l.agent_calls(), "{out}");
     let record = std::fs::read_to_string(l.fx.work.join(".spar/state/answer-42.json")).unwrap();
     assert!(record.contains("\"body\": \"answered\""), "{record}");
+}
+
+/// A drafted answer is saved for the repository its issue was read from, not
+/// whichever one the checkout named first: the two differ when the remote
+/// changes between those reads.
+#[test]
+#[cfg(unix)]
+fn a_dry_run_answer_is_saved_for_its_issues_repository() {
+    let l = Listening::new(
+        "answerhome",
+        ANSWER_DRAFT,
+        ANSWER_CHECK,
+        &listen_gh(7, "aaa", "alice", "OPEN"),
+    );
+    let row = asking_issue(&l);
+    let text = std::fs::read_to_string(&row).unwrap();
+    std::fs::write(&row, text.replace("example/project", "example/private")).unwrap();
+
+    let (ok, out, _) = l.command(
+        "answer",
+        &["42", "--dry-run"],
+        &[("SPAR_FAKE_ISSUE_ROW", row.to_str().unwrap())],
+    );
+
+    assert!(ok, "{out}");
+    let saved = l.fx.work.join(".spar/reviews");
+    assert!(
+        saved.join("pr-42@github.com+example+private.md").exists(),
+        "{out}"
+    );
+    assert!(
+        !saved.join("pr-42@github.com+example+project.md").exists(),
+        "{out}"
+    );
 }
 
 /// A poll is all or nothing. A second page that failed used to be skipped

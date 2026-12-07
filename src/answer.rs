@@ -743,10 +743,7 @@ fn inner(
             } else {
                 "pr_comments is none"
             };
-            let saved = repo
-                .github_url()
-                .and_then(|home| repo.save_pending_comment(number, home, text));
-            match saved {
+            match repo.save_pending_comment(number, &url, text) {
                 Ok(path) => log!(
                     "{why}, nothing posted. Saved to {}; `spar post {number}` posts it.",
                     path.display()

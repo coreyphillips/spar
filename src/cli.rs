@@ -2137,9 +2137,10 @@ fn cmd_post(
         bail!("--file posts one review, so give it one pull request number");
     }
 
-    // Where `gh pr comment` and `gh issue comment` post a bare number. Only a
-    // comment saved for that repository's item is read: one saved for another
-    // repository with the same number would be published on the wrong one.
+    // The checkout's repository. Only a comment saved for its item is read:
+    // one saved for another repository with the same number would be
+    // published on the wrong one. It is posted by address, since a bare
+    // number goes wherever the remote points by the time gh runs.
     let home = match file {
         Some(_) => None,
         None => Some(repo.github_url()?),
@@ -2185,7 +2186,11 @@ fn cmd_post(
         // A saved answer names the mentions it judged, and it belongs on its
         // issue, which `gh pr comment` refuses.
         if !answer::answered_keys(&text).is_empty() {
-            match repo.comment_issue(*number, &text) {
+            let posted = match home {
+                Some(home) => repo.comment_issue_in(home, *number, &text),
+                None => repo.comment_issue(*number, &text),
+            };
+            match posted {
                 Ok(()) => {
                     log!("posted to #{number}");
                     answer::note_posted(&repo, *number, &text);
@@ -2199,7 +2204,11 @@ fn cmd_post(
         }
         // Through the style gate like anything else spar sends, so an edit that
         // reintroduces a banned dash is caught rather than published.
-        match repo.comment_pr(*number, &text) {
+        let posted = match home {
+            Some(home) => repo.comment_pr_in(home, *number, &text),
+            None => repo.comment_pr(*number, &text),
+        };
+        match posted {
             Ok(url) => {
                 log!(
                     "posted to PR #{number}{}",

@@ -6638,17 +6638,42 @@ impl Repo {
     /// pull request's own. `gh pr comment` posts to the remote's host either
     /// way.
     pub fn comment_pr_on(&self, number: i64, body: &str, host: &str) -> Result<Option<String>> {
+        let target = number.to_string();
+        self.comment_with("pr", &target, number, body, || {
+            self.issue_comments(number, host)
+        })
+    }
+
+    /// `comment_pr` on pull request `number` of the repository at `home`,
+    /// `https://host/owner/name`, whatever the checkout's remote names by the
+    /// time gh runs.
+    pub fn comment_pr_in(&self, home: &str, number: i64, body: &str) -> Result<Option<String>> {
+        let at = self.record_failed_write(item_home(home, number, "comment"))?;
+        let target = format!("{home}/pull/{number}");
+        self.comment_with("pr", &target, number, body, || {
+            self.issue_comments_at(number, &at)
+        })
+    }
+
+    /// Post `body` with `gh {kind} comment {target}` unless `comments` already
+    /// holds it, and read `comments` again when gh reports a failure.
+    fn comment_with(
+        &self,
+        kind: &str,
+        target: &str,
+        number: i64,
+        body: &str,
+        comments: impl Fn() -> Result<Vec<Value>>,
+    ) -> Result<Option<String>> {
         let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.issue_comments(number, host))?;
-        if let Some(comment) = exact_comment(&comments, &body) {
+        let existing = self.record_failed_write(comments())?;
+        if let Some(comment) = exact_comment(&existing, &body) {
             return Ok(html_url(comment));
         }
-        let posted = self.gh(&["pr", "comment", &number.to_string(), "--body", &body]);
+        let posted = self.gh(&[kind, "comment", target, "--body", &body]);
         let result = match posted {
             Ok(stdout) => Ok(printed_url(&stdout)),
-            Err(post_error) => {
-                reconcile_comment_post(number, &body, post_error, self.issue_comments(number, host))
-            }
+            Err(post_error) => reconcile_comment_post(number, &body, post_error, comments()),
         };
         self.record_write(result)
     }
@@ -6858,20 +6883,22 @@ impl Repo {
     /// `comment_issue`, reading the comments already there from `host`, as
     /// `comment_pr_on` does.
     pub fn comment_issue_on(&self, number: i64, body: &str, host: &str) -> Result<()> {
-        let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.issue_comments(number, host))?;
-        if exact_comment(&comments, &body).is_some() {
-            return Ok(());
-        }
-        let posted = self.gh(&["issue", "comment", &number.to_string(), "--body", &body]);
-        let result = match posted {
-            Ok(_) => Ok(()),
-            Err(post_error) => {
-                reconcile_comment_post(number, &body, post_error, self.issue_comments(number, host))
-                    .map(|_| ())
-            }
-        };
-        self.record_write(result)
+        let target = number.to_string();
+        self.comment_with("issue", &target, number, body, || {
+            self.issue_comments(number, host)
+        })
+        .map(|_| ())
+    }
+
+    /// `comment_issue` on issue `number` of the repository at `home`, as
+    /// `comment_pr_in` does.
+    pub fn comment_issue_in(&self, home: &str, number: i64, body: &str) -> Result<()> {
+        let at = self.record_failed_write(item_home(home, number, "comment"))?;
+        let target = format!("{home}/issues/{number}");
+        self.comment_with("issue", &target, number, body, || {
+            self.issue_comments_at(number, &at)
+        })
+        .map(|_| ())
     }
 
     /// Comment, then close as not planned.

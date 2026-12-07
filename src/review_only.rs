@@ -886,7 +886,7 @@ fn finish(
         .then(|| review_verdict(judged))
         .flatten();
     let record = |state: &mut IssueRun, posted: bool| {
-        write_record(repo, state, pr.number, reviewed, judged, verdict, posted);
+        write_record(repo, state, pr, reviewed, judged, verdict, posted);
     };
     // `pr_comments = "none"` promises spar will not comment on a pull request.
     // Review mode used to post regardless, which made the promise false and left
@@ -895,7 +895,7 @@ fn finish(
     if silent {
         println!("\n{comment}\n");
         say_unposted_lines(pr.number, &inline.comments);
-        save_unposted(repo, pr.number, &comment, held_because(dry_run));
+        save_unposted(repo, pr, &comment, held_because(dry_run));
         record(state, false);
         return Ok(());
     }
@@ -904,7 +904,7 @@ fn finish(
     // review, which approves nothing and asks for nothing.
     let posted = match repo.record_failed_write(moved_since(repo, pr, reviewed.head)) {
         Ok(Some(now)) => {
-            hold_back(repo, state, pr.number, &comment, reviewed.head, &now);
+            hold_back(repo, state, pr, &comment, reviewed.head, &now);
             return Ok(());
         }
         Ok(None) if reviewed.opts.verdict || !inline.comments.is_empty() => repo.submit_review(
@@ -940,7 +940,7 @@ fn finish(
             state.notes.push(format!("could not post the review: {e}"));
             println!("\n{comment}\n");
             say_unposted_lines(pr.number, &inline.comments);
-            save_unposted(repo, pr.number, &comment, POST_FAILED);
+            save_unposted(repo, pr, &comment, POST_FAILED);
             record(state, false);
         }
     }
@@ -990,16 +990,16 @@ fn moved_since(repo: &Repo, pr: &PrView, reviewed: &str) -> Result<Option<String
 fn hold_back(
     repo: &Repo,
     state: &mut IssueRun,
-    number: i64,
+    pr: &PrView,
     body: &str,
     reviewed: &str,
     now: &str,
 ) {
     let note = moved_note(reviewed, now);
-    log!("PR #{number}: {note}");
+    log!("PR #{}: {note}", pr.number);
     state.status = Status::Moved;
     state.notes.insert(0, note);
-    save_unposted(repo, number, body, "the head moved, nothing posted");
+    save_unposted(repo, pr, body, "the head moved, nothing posted");
 }
 
 /// A look that stops before any agent runs, because the head it would read is
@@ -1061,8 +1061,9 @@ fn moved_note(reviewed: &str, now: &str) -> String {
 
 /// Save what was not posted for `spar post`, and say where it went, after
 /// `why`.
-fn save_unposted(repo: &Repo, number: i64, text: &str, why: &str) {
-    match repo.save_pending_comment(number, text) {
+fn save_unposted(repo: &Repo, pr: &PrView, text: &str, why: &str) {
+    let number = pr.number;
+    match repo.save_pending_comment(number, &pr.url, text) {
         Ok(path) => log!(
             "{why}. Saved to {}. Post it with `spar post {number}`, or edit that file first.",
             path.display()
@@ -1232,13 +1233,18 @@ fn review_verdict(judged: &[Judged]) -> Option<ReviewVerdict> {
 fn write_record(
     repo: &Repo,
     state: &mut IssueRun,
-    number: i64,
+    pr: &PrView,
     reviewed: Reviewed<'_>,
     judged: &[Judged],
     verdict: Option<ReviewVerdict>,
     posted: bool,
 ) {
-    if !posted && repo.read_review_record(number).is_some_and(|r| r.posted) {
+    let number = pr.number;
+    if !posted
+        && repo
+            .read_review_record(number, &pr.url)
+            .is_some_and(|r| r.posted)
+    {
         logdim!("PR #{number}: the posted review stays on record; this one was not posted");
         return;
     }
@@ -1251,7 +1257,7 @@ fn write_record(
         verdict,
         posted,
     };
-    if let Err(e) = repo.write_review_record(number, &record) {
+    if let Err(e) = repo.write_review_record(number, &pr.url, &record) {
         logdim!("could not record the review of PR #{number}: {e}");
         state
             .notes
@@ -1539,7 +1545,11 @@ fn recheck_inner(
     pr_number: i64,
     mode: RecheckMode,
 ) -> Result<IssueRun> {
-    let record = match repo.read_review_record(pr_number) {
+    // The record is the one named for this pull request's repository. A
+    // record of a pull request elsewhere with this number is never read, as
+    // its findings would be posted here.
+    let pr: PrView = repo.pr_view(pr_number)?;
+    let record = match repo.read_review_record(pr_number, &pr.url) {
         Some(record) if record.posted => record,
         Some(_) => {
             log!(
@@ -1548,11 +1558,16 @@ fn recheck_inner(
             return Ok(fresh_instead(agents, cfg, repo, pr_number, mode));
         }
         None => {
+            if repo.has_unscoped_review_record(pr_number) {
+                logdim!(
+                    "PR #{pr_number}: .spar/state/review-{pr_number}.json is from an older spar \
+                     and names no repository, so it is not read"
+                );
+            }
             log!("PR #{pr_number}: no review on record, so this is a fresh review");
             return Ok(fresh_instead(agents, cfg, repo, pr_number, mode));
         }
     };
-    let pr: PrView = repo.pr_view(pr_number)?;
     if !pr.is_open() {
         bail!("PR #{pr_number} is {}", pr.state.to_lowercase());
     }
@@ -1910,12 +1925,12 @@ fn recheck_phases(
     if silent {
         println!("\n{body}\n");
         say_unposted_lines(pr.number, &inline.comments);
-        save_unposted(repo, pr.number, &body, held_because(look.mode.dry_run));
+        save_unposted(repo, pr, &body, held_because(look.mode.dry_run));
         return Ok(());
     }
     let posted = match repo.record_failed_write(moved_since(repo, pr, look.head)) {
         Ok(Some(now)) => {
-            hold_back(repo, state, pr.number, &body, look.head, &now);
+            hold_back(repo, state, pr, &body, look.head, &now);
             return Ok(());
         }
         Ok(None) => repo.submit_review(pr, verdict, &brief, &body, look.head, &inline.comments),
@@ -1938,7 +1953,7 @@ fn recheck_phases(
                 &judged,
                 verdict,
             );
-            if let Err(e) = repo.write_review_record(pr.number, &next) {
+            if let Err(e) = repo.write_review_record(pr.number, &pr.url, &next) {
                 logdim!("could not record the second look at PR #{}: {e}", pr.number);
                 state
                     .notes
@@ -1950,7 +1965,7 @@ fn recheck_phases(
             state.notes.push(format!("could not post the review: {e}"));
             println!("\n{body}\n");
             say_unposted_lines(pr.number, &inline.comments);
-            save_unposted(repo, pr.number, &body, POST_FAILED);
+            save_unposted(repo, pr, &body, POST_FAILED);
         }
     }
     Ok(())

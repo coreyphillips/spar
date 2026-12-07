@@ -4812,6 +4812,12 @@ fn local_resume_state_is_cleaned_for_its_own_pull_request() {
     for path in [&own, &mirror] {
         std::fs::write(path, r#"{"version":2,"round":1,"next_actor":"b"}"#).unwrap();
     }
+    // The review records go the same way.
+    let own_record = record_path(&fx, "ghe.example.com", 43);
+    let mirror_record = record_path(&fx, "github.com", 43);
+    for path in [&own_record, &mirror_record] {
+        std::fs::write(path, r#"{"version":1,"head":"abc","reviewed_at":"x"}"#).unwrap();
+    }
 
     let (ok, out, err) = spar_with_path(
         &[
@@ -4830,8 +4836,14 @@ fn local_resume_state_is_cleaned_for_its_own_pull_request() {
         out.contains("removed state pr-43@ghe.example.com+example+project.json"),
         "{out}"
     );
+    assert!(
+        out.contains("removed state review-43@ghe.example.com+example+project.json"),
+        "{out}"
+    );
     assert!(!own.exists());
+    assert!(!own_record.exists());
     assert!(mirror.exists(), "{out}");
+    assert!(mirror_record.exists(), "{out}");
 }
 
 /// gh for a checkout whose origin is example/project on `host`, with PR #43
@@ -7518,25 +7530,58 @@ fn a_saved_review_round_trips_through_the_repo() {
     let fx = repo("pending");
     let repo = Repo::open(&fx.work, &cfg()).unwrap();
 
+    let own = pr_url("ghe.example.com", 366);
     assert!(
-        repo.read_pending_comment(366).is_none(),
+        repo.read_pending_comment(366, &own).is_none(),
         "nothing saved yet"
     );
 
     let review = "Two independent reviews.\n\nneeds changing before merge\n- Something real.";
-    let path = repo.save_pending_comment(366, review).unwrap();
-    assert!(path.ends_with("pr-366.md"), "{}", path.display());
-    assert_eq!(Some(review.to_string()), repo.read_pending_comment(366));
+    let path = repo.save_pending_comment(366, &own, review).unwrap();
+    assert!(
+        path.ends_with("pr-366@ghe.example.com+example+project.md"),
+        "{}",
+        path.display()
+    );
+    assert_eq!(
+        Some(review.to_string()),
+        repo.read_pending_comment(366, &own)
+    );
+    assert_eq!(
+        Some(review.to_string()),
+        repo.read_pending_comment(366, "https://ghe.example.com/example/project"),
+        "the checkout's repository reads the same file"
+    );
+    assert!(
+        repo.read_pending_comment(366, &pr_url("github.com", 366))
+            .is_none(),
+        "a mirror's pull request with the same number reads nothing"
+    );
 
     // It lives under .spar, which spar keeps out of the target repo's status.
     assert_eq!("", git(&fx.work, &["status", "--porcelain"]).trim());
 }
 
+/// A directory holding a gh that knows only that the checkout is
+/// github.com's example/project, which is all `spar post --dry-run` asks.
+#[cfg(unix)]
+fn fake_repo_gh(fx: &Fixture) -> PathBuf {
+    let bin = fx.dir.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    executable(
+        &bin.join("gh"),
+        "#!/bin/sh\nprintf 'unexpected gh call: %s\\n' \"$*\" >&2\nexit 64\n",
+    );
+    bin
+}
+
+#[cfg(unix)]
 #[test]
 fn post_says_so_when_there_is_nothing_saved() {
     let fx = repo("postmissing");
     std::fs::write(fx.work.join("spar.toml"), TWO_AGENTS).unwrap();
-    let (ok, _, err) = spar(
+    let bin = fake_repo_gh(&fx);
+    let (ok, _, err) = spar_with_path(
         &[
             "post",
             "366",
@@ -7546,6 +7591,7 @@ fn post_says_so_when_there_is_nothing_saved() {
             "spar.toml",
         ],
         &fx.work,
+        &bin,
     );
     assert!(!ok);
     assert!(err.contains("no saved review"), "{err}");
@@ -7557,15 +7603,21 @@ fn post_says_so_when_there_is_nothing_saved() {
 
 /// The point of the feature: read it, then post exactly what you read, without
 /// running the agents again.
+#[cfg(unix)]
 #[test]
 fn post_dry_run_prints_the_saved_review_without_touching_github() {
     let fx = repo("postdry");
     std::fs::write(fx.work.join("spar.toml"), TWO_AGENTS).unwrap();
     let repo = Repo::open(&fx.work, &cfg()).unwrap();
-    repo.save_pending_comment(366, "needs changing before merge\n- A real defect.")
-        .unwrap();
+    repo.save_pending_comment(
+        366,
+        &pr_url("github.com", 366),
+        "needs changing before merge\n- A real defect.",
+    )
+    .unwrap();
+    let bin = fake_repo_gh(&fx);
 
-    let (ok, out, _) = spar(
+    let (ok, out, _) = spar_with_path(
         &[
             "post",
             "366",
@@ -7576,9 +7628,69 @@ fn post_dry_run_prints_the_saved_review_without_touching_github() {
             "--dry-run",
         ],
         &fx.work,
+        &bin,
     );
     assert!(ok, "{out}");
     assert!(out.contains("A real defect."), "{out}");
+}
+
+/// The reproduction from #326: a review saved for the Enterprise repository's
+/// #43, then `spar post 43` in the same checkout once its origin is the public
+/// mirror. Nothing is posted, and an unscoped `pr-43.md` from an older spar
+/// is not posted either.
+#[cfg(unix)]
+#[test]
+fn post_never_sends_a_review_saved_for_another_repository() {
+    let fx = repo("post-mirror");
+    std::fs::write(fx.work.join("spar.toml"), TWO_AGENTS).unwrap();
+    let repo = Repo::open(&fx.work, &cfg()).unwrap();
+    repo.save_pending_comment(43, &pr_url("ghe.example.com", 43), "private review text")
+        .unwrap();
+    let bin = fx.dir.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.dir.join("gh.log");
+    executable(
+        &bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "repo view --json url --jq .url") printf 'https://github.com/example/project\n' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
+esac"#,
+            log = log.display()
+        ),
+    );
+    let post = || {
+        spar_with_path(
+            &[
+                "post",
+                "43",
+                "--repo",
+                fx.work.to_str().unwrap(),
+                "--config",
+                "spar.toml",
+            ],
+            &fx.work,
+            &bin,
+        )
+    };
+
+    let (ok, out, err) = post();
+    assert!(!ok, "{out}\n{err}");
+    assert!(err.contains("no saved review or answer for #43"), "{err}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("comment"), "{calls}");
+
+    let old = fx.work.join(".spar/reviews/pr-43.md");
+    std::fs::write(&old, "private review text").unwrap();
+    let (ok, out, err) = post();
+    assert!(!ok, "{out}\n{err}");
+    assert!(err.contains("is from an older spar"), "{err}");
+    assert!(err.contains("--file"), "{err}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("comment"), "{calls}");
+    assert!(old.exists());
 }
 
 #[cfg(unix)]
@@ -8230,7 +8342,7 @@ fn plain_enterprise_review(
         assert!(ok, "{out}");
         let text = Repo::open(&fx.work, &cfg())
             .unwrap()
-            .read_pending_comment(5)
+            .read_pending_comment(5, &pr_url("ghe.example.com", 5))
             .expect("the dry run saved the review");
         let mirrored = serde_json::json!([{
             "body": format!("{text}\n\n{}", spar::repo::COMMENT_MARKER),
@@ -8276,7 +8388,7 @@ fn a_plain_enterprise_review_reads_the_comments_on_its_own_host() {
     );
     assert_eq!(1, comments_read_on_enterprise(&log), "{log}");
     assert_eq!(1, log.matches("pr comment 5 --body ").count(), "{log}");
-    assert!(read_record(&fx, 5).posted);
+    assert!(read_record_on(&fx, "ghe.example.com", 5).posted);
 }
 
 /// The same comment on a public mirror with the same name and number is not
@@ -8316,7 +8428,7 @@ fn a_failed_enterprise_review_is_not_recovered_from_a_mirrors_comment() {
         comments_read_on_enterprise(&log),
         "the duplicate check, then the read back:\n{log}"
     );
-    assert!(!read_record(&fx, 5).posted);
+    assert!(!read_record_on(&fx, "ghe.example.com", 5).posted);
 }
 
 /// A pull request whose address names no repository gets no review, rather
@@ -8438,7 +8550,7 @@ const ENTERPRISE_POST_GH: &str = r##"set -eu
 printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
 case "$*" in
   "repo view --json url --jq .url") printf 'https://ghe.example.com/example/project\n' ;;
-  "api --paginate repos/{owner}/{repo}/issues/43/comments --hostname ghe.example.com")
+  "api --paginate repos/example/project/issues/43/comments --hostname ghe.example.com")
     if [ -f "$SPAR_FAKE_COMMENT_LANDED" ]; then
       printf '%s\n' '[{"body":"review landed\n\n<!-- spar:comment -->","html_url":"https://ghe.example.com/example/project/pull/43#issuecomment-7"}]'
     else
@@ -8451,7 +8563,7 @@ case "$*" in
     else
       printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1
     fi ;;
-  "pr comment 43 --body "*)
+  "pr comment https://ghe.example.com/example/project/pull/43 --body "*)
     if [ "${SPAR_FAKE_POST_LANDS:-1}" = 1 ]; then : > "$SPAR_FAKE_COMMENT_LANDED"; fi
     if [ "${SPAR_FAKE_POST_FAILS:-}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     printf 'https://ghe.example.com/example/project/pull/43#issuecomment-7\n' ;;
@@ -8466,7 +8578,7 @@ fn post_saved_enterprise_review(tag: &str, env: &[(&str, &str)]) -> (bool, Strin
     let (config, path) = fake_commands(&fx, "{}", ENTERPRISE_POST_GH);
     Repo::open(&fx.work, &cfg())
         .unwrap()
-        .save_pending_comment(43, "review landed")
+        .save_pending_comment(43, &pr_url("ghe.example.com", 43), "review landed")
         .unwrap();
     let log = fx.dir.join("gh.log");
     let landed = fx.dir.join("comment-landed");
@@ -8527,7 +8639,8 @@ fn post_puts_a_saved_enterprise_review_up_after_reading_that_host() {
         1,
         calls
             .iter()
-            .filter(|c| c.starts_with("pr comment 43 --body"))
+            .filter(|c| c
+                .starts_with("pr comment https://ghe.example.com/example/project/pull/43 --body"))
             .count(),
         "{calls:#?}"
     );
@@ -8766,25 +8879,39 @@ const CLEAN_REVIEW: &str =
     r#"{"verdict":"approve","next_action":"hand_back","summary":"fine","findings":[]}"#;
 const ONE_BLOCKER_REVIEW: &str = r#"{"verdict":"changes_requested","next_action":"hand_back","summary":"one defect","findings":[{"severity":"blocking","title":"Retry loop never terminates","detail":"the guard compares against Some(0)","file":"src/net.rs:88","in_scope":true,"problem":null,"reproduction":null,"impact":null,"expected":null}]}"#;
 
-fn read_record(fx: &Fixture, number: i64) -> spar::model::ReviewRecord {
-    let path = fx
-        .work
+/// Pull request `number` of example/project on `host`.
+fn pr_url(host: &str, number: i64) -> String {
+    format!("https://{host}/example/project/pull/{number}")
+}
+
+/// Where the review record of example/project's pull request `number` on
+/// `host` is kept.
+fn record_path(fx: &Fixture, host: &str, number: i64) -> PathBuf {
+    fx.work
         .join(".spar")
         .join("state")
-        .join(format!("review-{number}.json"));
+        .join(format!("review-{number}@{host}+example+project.json"))
+}
+
+fn read_record(fx: &Fixture, number: i64) -> spar::model::ReviewRecord {
+    read_record_on(fx, "github.com", number)
+}
+
+fn read_record_on(fx: &Fixture, host: &str, number: i64) -> spar::model::ReviewRecord {
+    let path = record_path(fx, host, number);
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("no review record at {}: {e}", path.display()));
     serde_json::from_str(&text).expect("a review record")
 }
 
 fn write_record(fx: &Fixture, number: i64, record: &serde_json::Value) {
-    let dir = fx.work.join(".spar").join("state");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join(format!("review-{number}.json")),
-        serde_json::to_string_pretty(record).unwrap(),
-    )
-    .unwrap();
+    write_record_on(fx, "github.com", number, record);
+}
+
+fn write_record_on(fx: &Fixture, host: &str, number: i64, record: &serde_json::Value) {
+    let path = record_path(fx, host, number);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_string_pretty(record).unwrap()).unwrap();
 }
 
 /// `spar review --verdict` with the fake pair, from the work tree. Returns
@@ -8923,7 +9050,11 @@ fn a_review_in_a_shallow_clone_without_a_merge_base_submits_no_verdict() {
     assert!(!submitted_a_review(&log), "{log}");
     assert!(!log.contains("pr comment"), "{log}");
     assert!(
-        !fx.work.join(".spar/state/review-42.json").exists(),
+        !fx.work.join(".spar/state").exists()
+            || std::fs::read_dir(fx.work.join(".spar/state"))
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with("review-42")),
         "a verdict was saved"
     );
 
@@ -9560,7 +9691,7 @@ fn a_review_with_line_comments_lost_to_a_gateway_error_is_not_sent_again() {
 fn post_dry_run(fx: &Fixture, number: i64) -> (bool, String) {
     let number = number.to_string();
     let config = fx.dir.join("spar.toml");
-    let (ok, out, err) = spar(
+    let (ok, out, err) = spar_with_path(
         &[
             "post",
             &number,
@@ -9571,6 +9702,7 @@ fn post_dry_run(fx: &Fixture, number: i64) -> (bool, String) {
             "--dry-run",
         ],
         &fx.dir,
+        &fx.dir.join("fake-bin"),
     );
     (ok, format!("{out}\n{err}"))
 }
@@ -9604,7 +9736,7 @@ fn a_review_that_could_not_be_posted_is_saved_for_spar_post() {
     assert!(!read_record(&fx, 5).posted);
     let saved = Repo::open(&fx.work, &cfg())
         .unwrap()
-        .read_pending_comment(5)
+        .read_pending_comment(5, &pr_url("github.com", 5))
         .expect("the summary was saved");
     assert!(saved.starts_with("Two independent reviews."), "{saved}");
     assert!(saved.contains(DETAIL), "{saved}");
@@ -9701,7 +9833,7 @@ fn a_dry_run_says_how_many_findings_would_go_on_their_lines() {
     assert!(!log.contains("pr comment"), "{log}");
     let saved = Repo::open(&fx.work, &cfg())
         .unwrap()
-        .read_pending_comment(5)
+        .read_pending_comment(5, &pr_url("github.com", 5))
         .expect("the summary was saved");
     assert!(
         saved.contains("- Retry loop never terminates (src/net.rs:88) [both]. the guard compares against Some(0)"),
@@ -9902,7 +10034,7 @@ fn a_recheck_that_could_not_be_posted_is_saved_for_spar_post() {
     assert_eq!(0, record.rechecks);
     let saved = Repo::open(&fx.work, &cfg())
         .unwrap()
-        .read_pending_comment(5)
+        .read_pending_comment(5, &pr_url("github.com", 5))
         .expect("the second look was saved");
     assert!(
         saved.starts_with("Rechecked after 1 new commit ("),
@@ -9976,6 +10108,52 @@ fn a_recheck_without_a_posted_review_on_record_reviews_afresh() {
     assert!(read_record(&fx, 9).posted);
 }
 
+/// The second half of #326: a posted record of the Enterprise repository's
+/// #9, and a second look at the github.com mirror's #9 from the same
+/// checkout. The mirror gets a first look, and none of the Enterprise
+/// record's findings, nor an unscoped `review-9.json`'s, go into it.
+#[test]
+#[cfg(unix)]
+fn a_recheck_never_reads_another_repositorys_review_record() {
+    let fx = repo("recheckmirror");
+    git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/9/head"]);
+    let head = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
+    let mut record = blocking_record("0000000");
+    record["findings"][0]["title"] = serde_json::json!("Private finding title");
+    write_record_on(&fx, "ghe.example.com", 9, &record);
+    std::fs::write(
+        fx.work.join(".spar/state/review-9.json"),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+
+    let (ok, out, log) = review_run(
+        &fx,
+        &["9", "--recheck", "--verdict"],
+        CLEAN_REVIEW,
+        CLEAN_REVIEW,
+        &review_gh(9, &head, "someone-else"),
+    );
+
+    assert!(ok, "{out}");
+    assert!(out.contains("no review on record"), "{out}");
+    assert!(out.contains("is from an older spar"), "{out}");
+    assert!(!log.contains("Private finding title"), "{log}");
+    assert!(
+        log.contains(&format!(
+            "{}Two independent reviews",
+            review_post(9, &head, "APPROVE")
+        )),
+        "{log}"
+    );
+    assert!(read_record(&fx, 9).posted);
+    assert_eq!(
+        "0000000",
+        read_record_on(&fx, "ghe.example.com", 9).head,
+        "the Enterprise record is left as it was"
+    );
+}
+
 /// A fake `gh` for a second look at pull request `number` on an Enterprise
 /// host, with head `head` and github.com as gh's default host. github.com has
 /// no such pull request, so anything asked of it is a 404. On the Enterprise
@@ -10017,7 +10195,7 @@ fn enterprise_recheck(tag: &str, env: &[(&str, &str)]) -> (Fixture, bool, String
     let fx = repo(tag);
     let before = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
     git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
-    write_record(&fx, 5, &blocking_record(&before));
+    write_record_on(&fx, "ghe.example.com", 5, &blocking_record(&before));
     commit(&fx.work, "file.txt", "bounded\n", "check the bound");
     git(&fx.work, &["push", "-q", "origin", "HEAD:refs/pull/5/head"]);
     let after = git(&fx.work, &["rev-parse", "HEAD"]).trim().to_string();
@@ -10094,7 +10272,7 @@ fn an_enterprise_recheck_stops_when_its_own_host_cannot_be_read() {
     assert!(!ok, "{out}");
     assert!(out.contains("HTTP 502"), "{out}");
     assert!(!log.contains("api -X"), "{log}");
-    assert_eq!(0, read_record(&fx, 5).rechecks);
+    assert_eq!(0, read_record_on(&fx, "ghe.example.com", 5).rechecks);
     asked_enterprise_only(&log);
 }
 
@@ -10497,10 +10675,10 @@ case "$*" in
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname github.com")
     if [ -f "${{SPAR_FAKE_ISSUE_ROW:-/nonexistent}}" ]; then cat "$SPAR_FAKE_ISSUE_ROW"
     else printf '%s\n' '{{"number":42,"title":"Retry smarter","state":"open","html_url":"https://github.com/example/project/issues/42","user":{{"login":"bob","type":"User"}},"author_association":"NONE","body":"please","created_at":"2026-10-20T09:00:00Z"}}'; fi ;;
-  "issue comment 42 "*) : ;;
+  "issue comment 42 "*|"issue comment https://github.com/example/project/issues/42 "*) : ;;
   "issue view 42 "*) printf '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"%s","url":"https://github.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}\n' "${{SPAR_FAKE_ISSUE_STATE:-OPEN}}" ;;
   "api repos/{{owner}}/{{repo}}/compare/"*) printf '3\n' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com")
+  "api --paginate repos/{{owner}}/{{repo}}/issues/{number}/comments"*|"api --paginate repos/{{owner}}/{{repo}}/issues/42/comments"*|"api --paginate repos/example/project/issues/{number}/comments --hostname github.com"|"api --paginate repos/example/project/issues/42/comments --hostname github.com")
     if [ "${{SPAR_FAKE_COMMENTS_FAIL:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi
     if [ "${{SPAR_FAKE_COMMENTS_PAGE_FAILS:-}}" = 1 ] || {{ [ "${{SPAR_FAKE_NOTE_FAILS:-}}" = 1 ] && grep -q '^pr comment ' "$SPAR_FAKE_GH_LOG"; }}; then
       printf '%s\n' '[{{"id":1,"body":"private review feedback","user":{{"login":"alice","type":"User"}},"author_association":"OWNER","created_at":"2026-10-20T10:00:00Z"}}]'
@@ -11598,7 +11776,11 @@ fn listen_once_does_not_post_a_second_look_whose_head_moved_while_it_ran() {
     let record = read_record(&l.fx, 7);
     assert_eq!(reviewed, record.head);
     assert_eq!(0, record.rechecks);
-    assert!(l.fx.work.join(".spar/reviews/pr-7.md").exists());
+    assert!(l
+        .fx
+        .work
+        .join(".spar/reviews/pr-7@github.com+example+project.md")
+        .exists());
     assert!(l.state()["pending"].get("7").is_some(), "{}", l.state());
 }
 
@@ -11930,7 +12112,7 @@ fn listen_schedules_a_second_look_for_an_enterprise_mention() {
     let l = Listening::refusing("listenghemention", "");
     let head = work_head(&l);
     l.with_gh(&enterprise_listen_gh(&head));
-    write_record(&l.fx, 5, &blocking_record(&head));
+    write_record_on(&l.fx, "ghe.example.com", 5, &blocking_record(&head));
 
     let (ok, out, log) = l.run(&["5", "--once", "--dry-run", "--since", "1d"]);
 
@@ -11998,7 +12180,7 @@ case "$*" in
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
 esac"#
     ));
-    write_record(&l.fx, 5, &blocking_record(&head));
+    write_record_on(&l.fx, "ghe.example.com", 5, &blocking_record(&head));
 
     let (ok, out, log) = l.run(&["5", "--once", "--dry-run", "--since", "1d"]);
 
@@ -12028,7 +12210,9 @@ esac"#
 fn listen_answers_an_enterprise_issue_mention_from_that_host() {
     let l = Listening::new("listenghanswer", ANSWER_DRAFT, ANSWER_CHECK, "");
     let row = asking_issue(&l);
-    let row = std::fs::read_to_string(row).unwrap();
+    let row = std::fs::read_to_string(row)
+        .unwrap()
+        .replace("https://github.com/", "https://ghe.example.com/");
     l.with_gh(&format!(
         r#"set -eu
 printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
@@ -12041,7 +12225,8 @@ case "$*" in
     printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n'
     printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"Issue 42","url":"https://ghe.example.com/api/v3/repos/example/project/issues/42","latest_comment_url":null,"type":"Issue"}}}}]' ;;
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname ghe.example.com") printf '%s\n' '{row}' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com"|\
+  "api --paginate repos/example/project/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
   "api graphql "*filterBy*" --hostname ghe.example.com") printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
   *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
   "api user --jq .login") printf 'someone-else\n' ;;
@@ -12080,7 +12265,9 @@ esac"#
 fn enterprise_drafted_answer(tag: &str) -> Listening {
     let l = Listening::new(tag, ANSWER_DRAFT, ANSWER_CHECK, "");
     let row = asking_issue(&l);
-    let row = std::fs::read_to_string(row).unwrap();
+    let row = std::fs::read_to_string(row)
+        .unwrap()
+        .replace("https://github.com/", "https://ghe.example.com/");
     l.with_gh(&format!(
         r#"set -eu
 printf '%s\n' "$*" >> "$SPAR_FAKE_GH_LOG"
@@ -12093,7 +12280,8 @@ case "$*" in
     printf 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n'
     printf '%s\n' '[{{"id":"1","unread":true,"reason":"mention","updated_at":"2026-10-20T10:01:00Z","subject":{{"title":"Issue 42","url":"https://ghe.example.com/api/v3/repos/example/project/issues/42","latest_comment_url":null,"type":"Issue"}}}}]' ;;
   "api repos/{{owner}}/{{repo}}/issues/42 --hostname ghe.example.com") printf '%s\n' '{row}' ;;
-  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
+  "api --paginate repos/{{owner}}/{{repo}}/issues/42/comments --hostname ghe.example.com"|\
+  "api --paginate repos/example/project/issues/42/comments --hostname ghe.example.com") printf '[]\n' ;;
   "api graphql "*filterBy*" --hostname ghe.example.com") printf '%s\n' '{{"data":{{"repository":{{"issues":{{"nodes":[]}}}}}}}}' ;;
   *"--hostname ghe.example.com"*) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
   "api user --jq .login") printf 'someone-else\n' ;;
@@ -12101,7 +12289,7 @@ case "$*" in
   "api "*) printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1 ;;
   "issue view 42 "*) printf '%s\n' '{{"number":42,"title":"Retry smarter","body":"please","labels":[],"state":"OPEN","url":"https://ghe.example.com/example/project/issues/42","author":{{"login":"bob"}},"comments":[]}}' ;;
   "pr list "*) printf '[]\n' ;;
-  "issue comment 42 "*)
+  "issue comment https://ghe.example.com/example/project/issues/42 "*)
     if [ "${{SPAR_FAKE_POST_FAILS:-}}" = 1 ]; then printf 'gh: HTTP 502: Bad Gateway\n' >&2; exit 1; fi ;;
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 64 ;;
 esac"#
@@ -12132,9 +12320,12 @@ fn post_puts_a_drafted_enterprise_answer_up_after_reading_that_host() {
 
     assert!(ok, "{out}\n{calls:#?}");
     assert!(out.contains("posted to #42"), "{out}");
-    let reads: Vec<&String> = calls.iter().filter(|c| c.contains("issues/42")).collect();
+    let reads: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.starts_with("api ") && c.contains("issues/42"))
+        .collect();
     assert_eq!(
-        vec!["api --paginate repos/{owner}/{repo}/issues/42/comments --hostname ghe.example.com"],
+        vec!["api --paginate repos/example/project/issues/42/comments --hostname ghe.example.com"],
         reads,
         "{calls:#?}"
     );
@@ -12142,7 +12333,9 @@ fn post_puts_a_drafted_enterprise_answer_up_after_reading_that_host() {
         1,
         calls
             .iter()
-            .filter(|c| c.starts_with("issue comment 42 --body"))
+            .filter(|c| c.starts_with(
+                "issue comment https://ghe.example.com/example/project/issues/42 --body"
+            ))
             .count(),
         "{calls:#?}"
     );
@@ -12161,7 +12354,10 @@ fn post_reads_a_failed_enterprise_answer_back_from_that_host() {
     assert!(out.contains("could not post to #42"), "{out}");
     assert!(out.contains("HTTP 502: Bad Gateway"), "{out}");
     assert!(!out.contains("could not be verified"), "{out}");
-    let reads: Vec<&String> = calls.iter().filter(|c| c.contains("issues/42")).collect();
+    let reads: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.starts_with("api ") && c.contains("issues/42"))
+        .collect();
     assert_eq!(2, reads.len(), "{calls:#?}");
     for read in reads {
         assert!(
@@ -12915,7 +13111,7 @@ fn answer_dry_run_posts_nothing_and_post_puts_it_on_the_issue() {
     assert_eq!(
         1,
         log.lines()
-            .filter(|c| c.starts_with("issue comment 42"))
+            .filter(|c| c.starts_with("issue comment https://github.com/example/project/issues/42"))
             .count(),
         "{log}"
     );
@@ -12927,6 +13123,40 @@ fn answer_dry_run_posts_nothing_and_post_puts_it_on_the_issue() {
     assert_eq!(2, l.agent_calls(), "{out}");
     let record = std::fs::read_to_string(l.fx.work.join(".spar/state/answer-42.json")).unwrap();
     assert!(record.contains("\"body\": \"answered\""), "{record}");
+}
+
+/// A drafted answer is saved for the repository its issue was read from, not
+/// whichever one the checkout named first: the two differ when the remote
+/// changes between those reads.
+#[test]
+#[cfg(unix)]
+fn a_dry_run_answer_is_saved_for_its_issues_repository() {
+    let l = Listening::new(
+        "answerhome",
+        ANSWER_DRAFT,
+        ANSWER_CHECK,
+        &listen_gh(7, "aaa", "alice", "OPEN"),
+    );
+    let row = asking_issue(&l);
+    let text = std::fs::read_to_string(&row).unwrap();
+    std::fs::write(&row, text.replace("example/project", "example/private")).unwrap();
+
+    let (ok, out, _) = l.command(
+        "answer",
+        &["42", "--dry-run"],
+        &[("SPAR_FAKE_ISSUE_ROW", row.to_str().unwrap())],
+    );
+
+    assert!(ok, "{out}");
+    let saved = l.fx.work.join(".spar/reviews");
+    assert!(
+        saved.join("pr-42@github.com+example+private.md").exists(),
+        "{out}"
+    );
+    assert!(
+        !saved.join("pr-42@github.com+example+project.md").exists(),
+        "{out}"
+    );
 }
 
 /// A poll is all or nothing. A second page that failed used to be skipped

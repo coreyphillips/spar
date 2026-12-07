@@ -772,6 +772,7 @@ fn inner_pr(
         repo,
         number,
         host,
+        &pr.url,
         &pr.title,
         &pr.body,
         &found,
@@ -890,6 +891,7 @@ fn inner_issue(
         repo,
         number,
         host,
+        &issue.url,
         &issue.title,
         issue.body_text(),
         &found,
@@ -947,6 +949,7 @@ fn act(
     repo: &Repo,
     number: i64,
     host: &str,
+    url: &str,
     title: &str,
     description: &str,
     found: &Gathered,
@@ -1128,7 +1131,9 @@ fn act(
     }
 
     // -- say it, then resolve --------------------------------------------
-    post(repo, number, host, &items, mode, state, &mut seen, on_issue);
+    post(
+        repo, number, host, url, &items, mode, state, &mut seen, on_issue,
+    );
     // Counted when the run had something to say or to push, which is what
     // another bot can answer. A run that judged everything as asking for
     // nothing is the loop ending, not one more turn of it.
@@ -1489,6 +1494,7 @@ fn post(
     repo: &Repo,
     number: i64,
     host: &str,
+    url: &str,
     items: &[Settled],
     mode: &Mode,
     state: &mut IssueRun,
@@ -1526,7 +1532,7 @@ fn post(
         // every Implement and the Defer branch printed instead of filing. A
         // commit answering a comment whose answer nobody can see is the worst
         // available outcome.
-        let saved = repo.save_pending_comment(number, &summary.unwrap_or_default());
+        let saved = repo.save_pending_comment(number, url, &summary.unwrap_or_default());
         match saved {
             Ok(path) => log!(
                 "{why}, nothing posted and nothing pushed. Saved to {}.",

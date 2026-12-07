@@ -330,8 +330,8 @@ pub struct Repo {
     /// `std::thread::scope` whenever both agents are asked at the same time,
     /// and only `OnceLock` is `Sync`.
     viewer: OnceLock<String>,
-    /// The host of this checkout's GitHub repository, asked at most once.
-    host: OnceLock<String>,
+    /// The address of this checkout's GitHub repository, asked at most once.
+    url: OnceLock<String>,
     /// Highest persisted checkpoint observed for each pull request.
     ///
     /// Kept in memory so a transient state read cannot reset the sequence
@@ -1706,31 +1706,30 @@ pub fn parse_issue_assignments(text: &str) -> Option<crate::model::AssignedIssue
     assigned_issue(v.pointer("/data/repository/issue")?)
 }
 
-/// The pull request a per item state file is about: `pr-12@host+owner+name.json`,
-/// `review-12.json`, `checkin-12.json`, and `pr-12.json` from before resume
-/// state was named for its repository. None for anything else, so the shared
+/// The pull request a per item state file is about:
+/// `pr-12@host+owner+name.json`, `review-12@host+owner+name.json`,
+/// `checkin-12.json`, and `pr-12.json` or `review-12.json` from before those
+/// were named for their repository. None for anything else, so the shared
 /// files beside them, `spend.json` and the rest, are never touched.
 pub(crate) fn state_file_number(name: &str) -> Option<i64> {
     let stem = name.strip_suffix(".json")?;
-    let digits = match stem.strip_prefix("pr-") {
-        Some(rest) => rest.split_once('@').map_or(rest, |(number, _)| number),
-        None => ["review-", "checkin-"]
-            .iter()
-            .find_map(|prefix| stem.strip_prefix(prefix))?,
-    };
+    let rest = ["pr-", "review-", "checkin-"]
+        .iter()
+        .find_map(|prefix| stem.strip_prefix(prefix))?;
+    let digits = rest.split_once('@').map_or(rest, |(number, _)| number);
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
         .then(|| digits.parse().ok())
         .flatten()
 }
 
-/// The file name of pull request `number`'s resume state at `home`, such as
+/// The file name of item `number`'s `kind` file at `home`, such as
 /// `pr-43@ghe.example.com+example+project.json`.
 ///
 /// Each part is lowercased, as GitHub compares them, and any byte but a
 /// letter, digit, dot, hyphen or underscore is escaped. So no two
 /// repositories share a name, and a host's port separator, which Windows
 /// refuses in a file name, never reaches one.
-fn state_file_name(home: &PrHome, number: i64) -> String {
+fn scoped_file_name(kind: &str, home: &PrHome, number: i64, extension: &str) -> String {
     let part = |text: &str| -> String {
         text.bytes()
             .map(|b| match b.to_ascii_lowercase() {
@@ -1740,16 +1739,26 @@ fn state_file_name(home: &PrHome, number: i64) -> String {
             .collect()
     };
     format!(
-        "pr-{number}@{}+{}+{}.json",
+        "{kind}-{number}@{}+{}+{}.{extension}",
         part(home.host),
         part(home.owner),
         part(home.name)
     )
 }
 
-/// Whether `name` is resume state named for a repository.
-fn is_resume_state_file(name: &str) -> bool {
-    name.starts_with("pr-") && name.contains('@') && state_file_number(name).is_some()
+/// The file name of pull request `number`'s resume state at `home`.
+fn state_file_name(home: &PrHome, number: i64) -> String {
+    scoped_file_name("pr", home, number, "json")
+}
+
+/// The file name of pull request `number`'s review record at `home`.
+fn review_record_file_name(home: &PrHome, number: i64) -> String {
+    scoped_file_name("review", home, number, "json")
+}
+
+/// Whether `name` is a state file named for a repository.
+fn is_scoped_state_file(name: &str) -> bool {
+    name.contains('@') && state_file_number(name).is_some()
 }
 
 /// Whether the viewer has already submitted this review: exactly one of these
@@ -2142,7 +2151,7 @@ impl Repo {
             keep_worktrees: cfg.loop_cfg.keep_worktrees,
             fork: OnceLock::new(),
             viewer: OnceLock::new(),
-            host: OnceLock::new(),
+            url: OnceLock::new(),
             checkpoints: Mutex::new(BTreeMap::new()),
             writes: WriteStats::default(),
             gh_answered: AtomicBool::new(false),
@@ -5874,8 +5883,18 @@ impl Repo {
     /// that way needs this as `--hostname`. A failure is an error rather than
     /// the default host, which could answer for a different repository.
     pub(crate) fn github_host(&self) -> Result<&str> {
-        if let Some(host) = self.host.get() {
-            return Ok(host);
+        let url = self.github_url()?;
+        host_of(url).ok_or_else(|| {
+            spar_err!("could not tell which GitHub host holds this repository. {url}")
+        })
+    }
+
+    /// The address gh resolves this checkout's GitHub repository to,
+    /// `https://host/owner/name`: where `gh pr comment` and `gh issue comment`
+    /// post when given only a number.
+    pub(crate) fn github_url(&self) -> Result<&str> {
+        if let Some(url) = self.url.get() {
+            return Ok(url);
         }
         let unknown = |said: &str| {
             spar_err!("could not tell which GitHub host holds this repository. {said}")
@@ -5887,10 +5906,12 @@ impl Repo {
             args.push(&named);
         }
         let url = self.gh(&args).map_err(|e| unknown(e.last_line()))?;
-        let host = host_of(&url)
-            .ok_or_else(|| unknown(url.trim()))?
-            .to_string();
-        Ok(self.host.get_or_init(|| host))
+        let url = url.trim();
+        if host_of(url).is_none() {
+            return Err(unknown(url));
+        }
+        let url = url.trim_end_matches('/').to_string();
+        Ok(self.url.get_or_init(|| url))
     }
 
     /// The login `gh` is authenticated as on `host`, the one holding a pull
@@ -6617,17 +6638,42 @@ impl Repo {
     /// pull request's own. `gh pr comment` posts to the remote's host either
     /// way.
     pub fn comment_pr_on(&self, number: i64, body: &str, host: &str) -> Result<Option<String>> {
+        let target = number.to_string();
+        self.comment_with("pr", &target, number, body, || {
+            self.issue_comments(number, host)
+        })
+    }
+
+    /// `comment_pr` on pull request `number` of the repository at `home`,
+    /// `https://host/owner/name`, whatever the checkout's remote names by the
+    /// time gh runs.
+    pub fn comment_pr_in(&self, home: &str, number: i64, body: &str) -> Result<Option<String>> {
+        let at = self.record_failed_write(item_home(home, number, "comment"))?;
+        let target = format!("{home}/pull/{number}");
+        self.comment_with("pr", &target, number, body, || {
+            self.issue_comments_at(number, &at)
+        })
+    }
+
+    /// Post `body` with `gh {kind} comment {target}` unless `comments` already
+    /// holds it, and read `comments` again when gh reports a failure.
+    fn comment_with(
+        &self,
+        kind: &str,
+        target: &str,
+        number: i64,
+        body: &str,
+        comments: impl Fn() -> Result<Vec<Value>>,
+    ) -> Result<Option<String>> {
         let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.issue_comments(number, host))?;
-        if let Some(comment) = exact_comment(&comments, &body) {
+        let existing = self.record_failed_write(comments())?;
+        if let Some(comment) = exact_comment(&existing, &body) {
             return Ok(html_url(comment));
         }
-        let posted = self.gh(&["pr", "comment", &number.to_string(), "--body", &body]);
+        let posted = self.gh(&[kind, "comment", target, "--body", &body]);
         let result = match posted {
             Ok(stdout) => Ok(printed_url(&stdout)),
-            Err(post_error) => {
-                reconcile_comment_post(number, &body, post_error, self.issue_comments(number, host))
-            }
+            Err(post_error) => reconcile_comment_post(number, &body, post_error, comments()),
         };
         self.record_write(result)
     }
@@ -6837,20 +6883,22 @@ impl Repo {
     /// `comment_issue`, reading the comments already there from `host`, as
     /// `comment_pr_on` does.
     pub fn comment_issue_on(&self, number: i64, body: &str, host: &str) -> Result<()> {
-        let body = signed(&self.record_failed_write(self.clean(body))?);
-        let comments = self.record_failed_write(self.issue_comments(number, host))?;
-        if exact_comment(&comments, &body).is_some() {
-            return Ok(());
-        }
-        let posted = self.gh(&["issue", "comment", &number.to_string(), "--body", &body]);
-        let result = match posted {
-            Ok(_) => Ok(()),
-            Err(post_error) => {
-                reconcile_comment_post(number, &body, post_error, self.issue_comments(number, host))
-                    .map(|_| ())
-            }
-        };
-        self.record_write(result)
+        let target = number.to_string();
+        self.comment_with("issue", &target, number, body, || {
+            self.issue_comments(number, host)
+        })
+        .map(|_| ())
+    }
+
+    /// `comment_issue` on issue `number` of the repository at `home`, as
+    /// `comment_pr_in` does.
+    pub fn comment_issue_in(&self, home: &str, number: i64, body: &str) -> Result<()> {
+        let at = self.record_failed_write(item_home(home, number, "comment"))?;
+        let target = format!("{home}/issues/{number}");
+        self.comment_with("issue", &target, number, body, || {
+            self.issue_comments_at(number, &at)
+        })
+        .map(|_| ())
     }
 
     /// Comment, then close as not planned.
@@ -7506,18 +7554,32 @@ impl Repo {
             .join(format!("issue-{number}.md"))
     }
 
-    /// Where `spar review` records what it reviewed, and a second look reads it.
-    pub fn review_record_path(&self, number: i64) -> PathBuf {
-        self.root
+    /// Where `spar review` records what it reviewed of pull request `number`,
+    /// and a second look reads it. `url` is the pull request's address or its
+    /// repository's.
+    ///
+    /// Named for the repository as well as the number, as resume state is: a
+    /// second look posts the recorded findings, and a checkout repointed at a
+    /// mirror would otherwise post them on the mirror's pull request.
+    pub fn review_record_path(&self, number: i64, url: &str) -> Result<PathBuf> {
+        let home = item_home(url, number, "review record")?;
+        Ok(self
+            .root
             .join(STATE_DIR)
             .join("state")
-            .join(format!("review-{number}.json"))
+            .join(review_record_file_name(&home, number)))
     }
 
     /// None when there is no record, or when it cannot be read. A record spar
     /// cannot read is one it reviews afresh over, and the log says so.
-    pub fn read_review_record(&self, number: i64) -> Option<crate::model::ReviewRecord> {
-        let path = self.review_record_path(number);
+    pub fn read_review_record(&self, number: i64, url: &str) -> Option<crate::model::ReviewRecord> {
+        let path = match self.review_record_path(number, url) {
+            Ok(path) => path,
+            Err(e) => {
+                logdim!("{e}");
+                return None;
+            }
+        };
         let text = std::fs::read_to_string(&path).ok()?;
         match serde_json::from_str(&text) {
             Ok(record) => Some(record),
@@ -7531,9 +7593,20 @@ impl Repo {
     pub fn write_review_record(
         &self,
         number: i64,
+        url: &str,
         record: &crate::model::ReviewRecord,
     ) -> Result<()> {
-        write_json_atomic(&self.review_record_path(number), record)
+        write_json_atomic(&self.review_record_path(number, url)?, record)
+    }
+
+    /// Whether a `review-N.json` from before review records were named for
+    /// their repository is still here. It is never read.
+    pub(crate) fn has_unscoped_review_record(&self, number: i64) -> bool {
+        self.root
+            .join(STATE_DIR)
+            .join("state")
+            .join(format!("review-{number}.json"))
+            .is_file()
     }
 
     /// Where a review after the merge records what it read. Not `review-N`,
@@ -7663,8 +7736,24 @@ impl Repo {
     // ran spar. State is kept on disk by default and can additionally travel in
     // a PR comment, which is what lets a run be resumed from another machine.
 
-    /// Where a comment spar produced but did not post is kept.
-    pub fn pending_comment_path(&self, number: i64) -> PathBuf {
+    /// Where a comment spar produced for pull request or issue `number` but did
+    /// not post is kept. `url` is the item's address or its repository's.
+    ///
+    /// Named for the repository as well as the number, so `spar post` in a
+    /// checkout repointed at a mirror finds nothing to post rather than this
+    /// repository's review.
+    pub fn pending_comment_path(&self, number: i64, url: &str) -> Result<PathBuf> {
+        let home = item_home(url, number, "saved comment")?;
+        Ok(self
+            .root
+            .join(STATE_DIR)
+            .join("reviews")
+            .join(scoped_file_name("pr", &home, number, "md")))
+    }
+
+    /// Where a saved comment from before they were named for their repository
+    /// is. It is never read, since nothing in it says where it belongs.
+    pub(crate) fn unscoped_pending_comment_path(&self, number: i64) -> PathBuf {
         self.root
             .join(STATE_DIR)
             .join("reviews")
@@ -7676,8 +7765,8 @@ impl Repo {
     /// A dry run that prints and forgets means agreeing with what you read
     /// costs a second full review. Saving it makes the whole point of reading
     /// it first: look, edit if you like, then post what you already paid for.
-    pub fn save_pending_comment(&self, number: i64, text: &str) -> Result<PathBuf> {
-        let path = self.pending_comment_path(number);
+    pub fn save_pending_comment(&self, number: i64, url: &str, text: &str) -> Result<PathBuf> {
+        let path = self.pending_comment_path(number, url)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| spar_err!("could not create {}: {e}", parent.display()))?;
@@ -7687,8 +7776,8 @@ impl Repo {
         Ok(path)
     }
 
-    pub fn read_pending_comment(&self, number: i64) -> Option<String> {
-        std::fs::read_to_string(self.pending_comment_path(number)).ok()
+    pub fn read_pending_comment(&self, number: i64, url: &str) -> Option<String> {
+        std::fs::read_to_string(self.pending_comment_path(number, url).ok()?).ok()
     }
 
     /// Where the resume state of pull request `number`, at `url`, is kept.
@@ -8021,15 +8110,22 @@ impl Repo {
 
         let mut removed = Vec::new();
         for (number, mut names) in by_number {
-            // Resume state goes only when it is named for the pull request
-            // whose state was read. One named for another repository belongs
-            // to a different pull request with this number.
-            let state = if names.iter().any(|name| is_resume_state_file(name)) {
+            // Resume state and a review record go only when they are named
+            // for the pull request whose state was read. One named for another
+            // repository belongs to a different pull request with this number.
+            let state = if names.iter().any(|name| is_scoped_state_file(name)) {
                 let Ok((state, url)) = self.try_pr_state_and_url(number) else {
                     continue;
                 };
-                let own = pr_home(&url, number).map(|home| state_file_name(&home, number));
-                names.retain(|name| !is_resume_state_file(name) || own.as_ref() == Some(name));
+                let own: Vec<String> = pr_home(&url, number)
+                    .map(|home| {
+                        vec![
+                            state_file_name(&home, number),
+                            review_record_file_name(&home, number),
+                        ]
+                    })
+                    .unwrap_or_default();
+                names.retain(|name| !is_scoped_state_file(name) || own.contains(name));
                 state
             } else {
                 self.pr_state(number)
@@ -10892,6 +10988,31 @@ pub(crate) fn pr_home(url: &str, number: i64) -> Option<PrHome<'_>> {
     (numbered && next().is_none()).then_some(PrHome { host, owner, name })
 }
 
+/// The repository holding pull request or issue `number`, for naming a file
+/// kept about it. `url` is the item's own address, `.../pull/{number}` or
+/// `.../issues/{number}`, or its repository's, `https://host/owner/name`.
+/// GitHub numbers a repository's pull requests and issues from one sequence,
+/// so either way the repository and number name one item.
+pub(crate) fn item_home<'a>(url: &'a str, number: i64, what: &str) -> Result<PrHome<'a>> {
+    let found = (|| {
+        let mut parts = url.trim().split_once("://")?.1.split('/');
+        let mut next = || parts.next().filter(|part| !part.is_empty());
+        let (host, owner, name) = (next()?, next()?, next()?);
+        let own = match next() {
+            None => true,
+            Some("pull" | "issues") => next()? == number.to_string() && next().is_none(),
+            Some(_) => false,
+        };
+        own.then_some(PrHome { host, owner, name })
+    })();
+    found.ok_or_else(|| {
+        spar_err!(
+            "could not tell which repository holds #{number} from the address {url:?}, so its \
+             {what} was not read or written"
+        )
+    })
+}
+
 /// Both halves together, for the tests that hold the real payload.
 pub fn find_linked_pr(json: &str, issue: i64) -> Option<PrRef> {
     pick_linked_pr(&linked_pr_rows(json)?, issue)
@@ -11056,7 +11177,7 @@ mod tests {
             keep_worktrees: false,
             fork: OnceLock::new(),
             viewer: OnceLock::new(),
-            host: OnceLock::new(),
+            url: OnceLock::new(),
             checkpoints: Mutex::new(BTreeMap::new()),
             writes: WriteStats::default(),
             gh_answered: AtomicBool::new(false),
@@ -14639,11 +14760,46 @@ mod review_record_tests {
             state_file_name(&home("https://github.com/a/b+c/pull/43"), 43),
             "the separator is escaped inside a part"
         );
-        assert!(is_resume_state_file(
+        assert!(is_scoped_state_file(
             "pr-43@ghe.example.com+example+project.json"
         ));
-        assert!(!is_resume_state_file("pr-43.json"));
-        assert!(!is_resume_state_file("review-43.json"));
+        assert!(is_scoped_state_file(
+            "review-43@ghe.example.com+example+project.json"
+        ));
+        assert!(!is_scoped_state_file("pr-43.json"));
+        assert!(!is_scoped_state_file("review-43.json"));
+    }
+
+    /// A pull request's address, an issue's, and the checkout's repository
+    /// all name the same files for one repository and number, and no file for
+    /// another repository.
+    #[test]
+    fn saved_reviews_and_records_are_named_for_the_repository() {
+        let enterprise = "https://ghe.example.com/example/project/pull/43";
+        let mirror = "https://github.com/example/project/pull/43";
+        let name = |url| review_record_file_name(&item_home(url, 43, "test").unwrap(), 43);
+        assert_eq!(
+            "review-43@ghe.example.com+example+project.json",
+            name(enterprise)
+        );
+        assert_eq!(
+            name(enterprise),
+            name("https://ghe.example.com/example/project"),
+            "the checkout's repository names the same record"
+        );
+        assert_eq!(
+            name(enterprise),
+            name("https://ghe.example.com/example/project/issues/43")
+        );
+        assert_ne!(name(enterprise), name(mirror));
+        for elsewhere in [
+            "https://ghe.example.com/example/project/pull/44",
+            "https://ghe.example.com/example/project/pull/43/files",
+            "https://ghe.example.com/example",
+            "ghe.example.com/example/project",
+        ] {
+            assert!(item_home(elsewhere, 43, "test").is_err(), "{elsewhere}");
+        }
     }
 
     #[test]
@@ -14651,6 +14807,10 @@ mod review_record_tests {
         assert_eq!(
             Some(12),
             state_file_number("pr-12@github.com+example+project.json")
+        );
+        assert_eq!(
+            Some(12),
+            state_file_number("review-12@github.com+example+project.json")
         );
         assert_eq!(Some(12), state_file_number("pr-12.json"));
         assert_eq!(Some(12), state_file_number("review-12.json"));

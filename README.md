@@ -556,6 +556,13 @@ lines only in a review that posts itself, since the saved file is yours to edit
 and a line comment rebuilt from the record could bring back a finding you
 struck.
 
+The saved file is named for the pull request's host and repository as well as
+its number (`.spar/reviews/pr-108@github.com+owner+repo.md`). `spar post 108`
+reads only the one for the repository the checkout's origin now resolves to, so
+a checkout repointed at a mirror never posts the other repository's review
+there. A `pr-108.md` from an earlier release names no repository and is not
+posted on its own; check it, then pass it with `--file`.
+
 The same saving happens when `pr_comments = "none"` suppresses a comment, so
 nothing spar spent money producing is thrown away.
 
@@ -623,13 +630,18 @@ and the new points a second look raises go on their lines the same way. What
 it says about earlier points is unchanged. `inline_comments = false` under
 `[style]` keeps every finding in the comment alone, in full.
 
-Every review now leaves a record under `.spar/state/review-N.json`: the commit it
-read, when it began, and the points it raised with how well each was attested.
-That is what makes a second look possible:
+Every review now leaves a record under `.spar/state/review-N@host+owner+repo.json`:
+the commit it read, when it began, and the points it raised with how well each
+was attested. That is what makes a second look possible:
 
 ```bash
 spar review 108 --recheck   # after the author pushed or replied
 ```
+
+The record is named for the pull request's repository, like the saved review, so
+a second look reads only its own and `spar clean` removes only that one. A
+`review-N.json` from an earlier release is not read, and that pull request's
+next look is a first one.
 
 A second look reads the record, and before any agent runs it checks with `gh`
 alone whether anything changed: a new head, or something somebody other than you

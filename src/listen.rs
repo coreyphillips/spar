@@ -1384,7 +1384,10 @@ fn sweep_rows(
         // A named issue's open pull request joins the watch once spar has
         // reviewed it, so a review requested again there is a second look.
         if let Ok(OpenPr::Found(pr)) = repo.try_open_pr_for_issue(*issue, cfg.base_branch()) {
-            if repo.read_review_record(pr.number).is_some_and(|r| r.posted) {
+            if repo
+                .read_review_record(pr.number, &pr.url)
+                .is_some_and(|r| r.posted)
+            {
                 swept.rows.push(repo.sweep_pr(pr.number)?);
             }
         }
@@ -1410,7 +1413,7 @@ fn facts(
     match kind {
         ItemKind::Pr => {
             let row = repo.sweep_pr(number)?;
-            let record = repo.read_review_record(number);
+            let record = repo.read_review_record(number, &row.url);
             let posted = record.as_ref().is_some_and(|r| r.posted);
             let pending = review_pending(&row.review_requests, viewer, &in_team);
             // Everything below is read from the pull request's own address, as
@@ -1478,7 +1481,7 @@ fn facts(
                 .try_open_pr_for_issue(number, cfg.base_branch())?
                 .into_pr();
             let linked = open_pr.as_ref().and_then(|pr| {
-                repo.read_review_record(pr.number)
+                repo.read_review_record(pr.number, &pr.url)
                     .filter(|r| r.posted)
                     .map(|r| (pr.number, r))
             });
@@ -1820,7 +1823,8 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
                         from_thread: false,
                     }));
                     let record_head = |n: i64| {
-                        repo.read_review_record(n)
+                        let row = rows.iter().find(|row| row.number == n)?;
+                        repo.read_review_record(n, &row.url)
                             .filter(|r| r.posted)
                             .map(|r| r.head)
                     };
@@ -2051,7 +2055,14 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
                             Action::Recheck(pr) => *pr,
                             _ => number,
                         };
-                        let record_before = repo.read_review_record(acted_on);
+                        // The checkout's repository, where the dispatch reads
+                        // the pull request and so writes its record.
+                        let record_of = |n: i64| {
+                            repo.github_url()
+                                .ok()
+                                .and_then(|home| repo.read_review_record(n, home))
+                        };
+                        let record_before = record_of(acted_on);
                         let failed_before = repo.write_summary().failed;
                         let run = dispatch(agents, cfg, repo, action, number, &p);
                         dispatches += 1;
@@ -2070,7 +2081,7 @@ pub fn run(agents: &[Agent], cfg: &Config, repo: &Repo, opts: Opts) -> Result<i3
                         // that was: one it left alone holds an older commit,
                         // and taking that for the head would raise the same
                         // push again on every sweep.
-                        let record_after = repo.read_review_record(acted_on);
+                        let record_after = record_of(acted_on);
                         if record_after != record_before {
                             if let Some(record) = record_after {
                                 state.watched(acted_on, ItemKind::Pr).head = Some(record.head);

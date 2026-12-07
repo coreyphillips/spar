@@ -2137,23 +2137,40 @@ fn cmd_post(
         bail!("--file posts one review, so give it one pull request number");
     }
 
+    // Where `gh pr comment` and `gh issue comment` post a bare number. Only a
+    // comment saved for that repository's item is read: one saved for another
+    // repository with the same number would be published on the wrong one.
+    let home = match file {
+        Some(_) => None,
+        None => Some(repo.github_url()?),
+    };
     let mut failed = false;
     for number in prs {
-        let text = match file {
-            Some(path) => std::fs::read_to_string(path)
+        let saved = home.map(|home| repo.read_pending_comment(*number, home));
+        let text = match (file, saved) {
+            (Some(path), _) => std::fs::read_to_string(path)
                 .map_err(|e| spar_err!("could not read {}: {e}", path.display()))?,
-            None => match repo.read_pending_comment(*number) {
-                Some(text) => text,
-                None => {
+            (None, Some(Some(text))) => text,
+            (None, _) => {
+                let old = repo.unscoped_pending_comment_path(*number);
+                if old.is_file() {
+                    logging::error(format!(
+                        "no saved review or answer for #{number} in {}. {} is from an older spar \
+                         and names no repository, so it is not posted on its own; check it \
+                         belongs here and pass it with --file.",
+                        home.unwrap_or_default(),
+                        old.display()
+                    ));
+                } else {
                     logging::error(format!(
                         "no saved review or answer for #{number}. `spar review {number} \
                          --dry-run` or `spar answer {number} --dry-run` produces one, or pass \
                          --file."
                     ));
-                    failed = true;
-                    continue;
                 }
-            },
+                failed = true;
+                continue;
+            }
         };
         if text.trim().is_empty() {
             logging::error(format!("the saved review for PR #{number} is empty"));
@@ -2190,10 +2207,13 @@ fn cmd_post(
                 );
                 // The review the dry run recorded has now been seen, so a
                 // later push or reply gets a second look rather than a first.
-                if let Some(mut record) = repo.read_review_record(*number) {
+                let Ok(home) = repo.github_url() else {
+                    continue;
+                };
+                if let Some(mut record) = repo.read_review_record(*number, home) {
                     if !record.posted {
                         record.posted = true;
-                        if let Err(e) = repo.write_review_record(*number, &record) {
+                        if let Err(e) = repo.write_review_record(*number, home, &record) {
                             logdim!("could not mark the review record posted: {e}");
                         }
                     }

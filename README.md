@@ -14,7 +14,8 @@ It also reviews without touching: `spar review <pr>` puts two independent
 reviewers on a pull request you cannot push to, including one from a fork, and
 reports what they agree on and what they do not.
 
-Ships pairing **Claude Code** with **OpenAI Codex**. Any two CLIs work.
+The example pairs **Claude Code** with **OpenAI Codex**. You can use
+[Gemini](#using-gemini) in either seat or as a fallback.
 
 ## Why alternate instead of assigning roles
 
@@ -68,7 +69,7 @@ without changing a line of what is already there:
 
 ```bash
 spar doctor                 # says what is new since you wrote your config
-spar init --update          # appends those settings, commented out
+spar init --update          # appends missing settings and preset choices as comments
 ```
 
 ## Trying it without letting it do anything
@@ -1668,6 +1669,7 @@ which is worse than no review at all.
   found    codex      /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
   found    cursor     /Users/you/.local/bin/cursor-agent
   missing  gemini
+  missing  gemini-agy
   missing  grok
 
 wrote spar.toml
@@ -1706,12 +1708,61 @@ terse              = true
 See [`spar.example.toml`](spar.example.toml) for every option with its
 reasoning.
 
+### Using Gemini
+
+Choose the preset for the CLI you sign in to. Run the command in the last
+column to check which models your account can use.
+
+| Preset | Setup | Model choices |
+| --- | --- | --- |
+| `gemini-agy` | Install [Antigravity CLI](https://antigravity.google/docs/cli/tutorial/) and run `agy` to sign in with a personal Google account. | `agy models` |
+| `gemini` | Install [Gemini CLI](https://geminicli.com/docs/get-started/installation/) and configure an API key or [supported enterprise credentials](https://geminicli.com/docs/get-started/authentication/). | `gemini --list-models` or `/model` |
+
+Pick two installed presets in the order you want them to start. The first
+writes the initial draft. Use a separate file to try a pair alongside your
+existing config.
+
+```bash
+spar init --agents gemini-agy codex --out trial.toml
+spar doctor --config trial.toml
+spar review 108 --dry-run --config trial.toml
+```
+
+For an existing config, `spar init --update` appends commented model choices.
+Keep the table header to preserve the name used by `first_implementor` and
+saved turns. Replace the old `preset`, `model`, and `effort` lines in either
+agent's table. To replace a Grok backup, make the same change inside the
+existing fallback table. For example, the following keeps the two primaries
+and uses Gemini only if the second one cannot answer.
+
+```toml
+[agents.codex.fallback]
+preset = "gemini-agy"
+# model = "gemini-4-hydrogen-medium"
+```
+
+Omit `model` to use the CLI's own selection. The comments are suggestions,
+and a new model ID works without a Spar update. The `gemini` preset ignores
+effort. With `gemini-agy`, use an effort supported by the model. Orchestrator
+manages its own effort, so omit it from both the agent and shared schedule.
+
+Both presets read the final `response` from the CLI's JSON output.
+[Antigravity](https://antigravity.google/docs/cli/headless/) accepts a schema
+directly. Spar includes the schema in the prompt for
+[Gemini CLI](https://geminicli.com/docs/cli/headless/).
+
+Both request automatic file edits only on editing turns. Run in a trusted
+checkout. Gemini CLI requires [folder trust](https://geminicli.com/docs/cli/trusted-folders/)
+for headless work, including worktrees. Its temporary [tool policy](https://geminicli.com/docs/reference/policy-engine/)
+allows common forms of `git diff`, `git show`, `git log`, and `git status`
+for inspection. Other commands depend on your CLI's permissions. Use the
+loop's `check` setting to run your test command after edits.
+
 ## Pairing other agents
 
-An agent is a command template plus an output adapter, not a class. Supporting a
-new CLI is a preset file, not a code change. Presets ship for claude, codex,
-cursor, gemini, grok, and aider; any two can be paired, and agent names are
-arbitrary.
+An agent is a command template plus an output adapter. Presets ship for
+claude, codex, cursor, gemini, gemini-agy, grok, and aider. Pick any two with
+`spar init --agents FIRST SECOND`. Agent names in the config are arbitrary.
 
 To wire up something with no preset, declare it inline:
 
@@ -1722,10 +1773,14 @@ output  = "text"            # text | jsonl | json
 ```
 
 Placeholders: `{prompt}` `{system}` `{model}` `{effort}` `{cwd}` `{schema}`
-`{schema_file}`.
+`{schema_file}` `{policy_file}`. For a CLI that reads a TOML tool policy,
+set `policy` to its contents. Spar writes it to a temporary file for the
+duration of the call and passes its path through `{policy_file}`.
 
 An argument group whose placeholder is unset is dropped whole, so omitting
 `model` drops the `-m` flag rather than passing an empty string.
+An inline group such as `{ edit = ["--approval-mode", "auto_edit"] }` only
+appears on calls that may change files.
 
 Spar does not add writable Git metadata paths to editing commands. They leave
 changes in the working tree, then spar stages and commits them after the
@@ -1972,6 +2027,7 @@ spar doctor         # check prerequisites and resolve each configured agent
 spar doctor --config other.toml   # check a config before adopting it
 
 spar init                     # write spar.toml from the CLIs you have
+spar init --agents claude gemini  # choose the pair and first implementor
 spar init --out other.toml    # somewhere else
 spar init --force             # overwrite an existing config
 ```

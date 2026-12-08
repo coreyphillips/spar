@@ -13,7 +13,7 @@ effort = "high"       # high | low | medium | xhigh | max
 preset = "codex"
 model  = "gpt-6.1-sol"  # gpt-6.1-sol | gpt-6-astra | gpt-6-sol | gpt-6-luna |
                         # gpt-5.6-sol | gpt-5.6-terra | gpt-5.6-luna |
-                        # gpt-5.6-pro | gpt-5.5
+                        # gpt-5.6-pro | gpt-5.5 | gpt-5.3-codex-spark
 effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
                         # none
                         # Codex lists neither set in its help, so these were
@@ -31,6 +31,7 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 #   model        = "opus"       # omit to use the CLI's own default
 #   effort       = "high"       # omit to use the CLI's own default
 #   command      = [...]        # a template of your own, instead of a preset
+#   policy       = "..."        # inline TOML passed via {policy_file}
 #   output       = "text"       # text | jsonl | json
 #   timeout      = 3600         # seconds one call may take before spar gives up.
 #                               # A timeout costs the whole call and is never
@@ -60,9 +61,43 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 # that is not installed warns at startup and is otherwise ignored, because a
 # missing backup should not stop a run whose pair is fine.
 #
-# Any two agents work. To pair different CLIs, point at other presets:
-#   [agents.gemini]
+# Other built-in presets for either agent or a fallback
+# Keep the table header and replace the old preset, model and effort lines.
+# For example, to replace Grok as a backup, put one of the choices below
+# inside [agents.codex.fallback]. Keep exactly two primary agents.
+# You can also start a new config with `spar init --agents gemini-agy codex`.
+#
+# Sign in with a personal Google account using Antigravity CLI (`agy`).
+# Run `agy models` for your account. The list varies by plan.
+#   preset = "gemini-agy"
+#   model = "gemini-4-hydrogen-medium"
+#   effort = "medium"    # low | medium | high | xhigh | max, model dependent
+# Omit effort and shared effort settings for Orchestrator.
+#   gemini-4-hydrogen-low | gemini-4-hydrogen-medium |
+#   gemini-4-hydrogen-high | gemini-4-hydrogen-xhigh |
+#   gemini-4-neon-low | gemini-4-neon-medium | gemini-4-neon-high |
+#   gemini-4-neon-xhigh | gemini-4-carbon-low | gemini-4-carbon-medium |
+#   gemini-4-carbon-high | gemini-pro-orchestrator-neon |
+#   gemini-pro-orchestrator | gemini-4-argon-medium | gemini-4-argon-high |
+#   gemini-3.8-flash-low | gemini-3.8-flash-medium | gemini-3.8-flash-high |
+#   gemini-3.7-flash-low | gemini-3.7-flash-medium | gemini-3.7-flash-high |
+#   gemini-3.6-flash-low | gemini-3.6-flash-medium | gemini-3.6-flash-high |
+#   gemini-3.1-pro-low | gemini-3.1-pro-high
+#
+# With an API key or supported enterprise account, use Gemini CLI.
+# Check `gemini --list-models` or /model. There is no effort flag.
 #   preset = "gemini"
+#   model = "auto"
+#   auto | pro | flash | flash-lite | gemini-3.8-flash | gemini-3.5-flash |
+#   gemini-3.5-flash-lite | gemini-3.1-pro-preview |
+#   gemini-3.1-pro-preview-customtools | gemini-3.1-flash-lite |
+#   gemini-3-flash-preview | gemini-2.5-pro | gemma-4-31b-it | gemma-4-26b-a4b-it
+#
+#   preset = "grok"
+#   model = "grok-4.7"   # grok-4.7 | grok-4.6 | grok-4.5 | composer-2.5
+#   effort = "high"      # low | medium | high | xhigh, omit for composer-2.5
+#   preset = "cursor"
+#   model = "kimi-k3-max"  # kimi-k3-max | composer-2.5 | auto
 #
 # Or declare a command template inline, with no preset at all. An argument group
 # whose placeholder is unset is dropped whole, so omitting `model` drops the
@@ -74,6 +109,8 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 #   timeout = 7200            # a slow model on a large repo
 #
 # Placeholders: {prompt} {system} {model} {effort} {cwd} {schema} {schema_file}
+# Use { edit = ["--approval-mode", "auto_edit"] } inside a command template
+# for arguments that should only be present when Spar requests edits.
 #
 # Editing calls leave working tree changes uncommitted. Spar stages and commits
 # them after accepting the structured report, so a linked worktree does not

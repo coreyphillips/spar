@@ -25,6 +25,7 @@ pub const BUILTIN_PRESETS: &[(&str, &str)] = &[
     ("codex", include_str!("../presets/codex.toml")),
     ("cursor", include_str!("../presets/cursor.toml")),
     ("gemini", include_str!("../presets/gemini.toml")),
+    ("gemini-agy", include_str!("../presets/gemini-agy.toml")),
     ("grok", include_str!("../presets/grok.toml")),
 ];
 
@@ -32,20 +33,21 @@ pub const BUILTIN_PRESETS: &[(&str, &str)] = &[
 // Agents
 // ---------------------------------------------------------------------------
 
-/// One element of a command template: a bare argument, or a group that is
-/// dropped whole when its placeholder is unset.
+/// Groups drop as a unit when a placeholder is unset. An edit group also
+/// drops on read-only calls, so a review need not grant permission to write.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum CommandPart {
     One(String),
     Group(Vec<String>),
+    Edit { edit: Vec<String> },
 }
 
 impl CommandPart {
     pub fn args(&self) -> &[String] {
         match self {
             CommandPart::One(s) => std::slice::from_ref(s),
-            CommandPart::Group(v) => v,
+            CommandPart::Group(v) | CommandPart::Edit { edit: v } => v,
         }
     }
 }
@@ -93,6 +95,9 @@ pub struct AgentSpec {
     #[serde(skip)]
     pub name: String,
     pub command: Vec<CommandPart>,
+    /// Inline tool policy for CLIs that accept a TOML file.
+    #[serde(default)]
+    pub policy: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -1204,7 +1209,7 @@ fn build_spec(name: &str, raw: &Value) -> Result<AgentSpec> {
     if spec.command.is_empty() {
         bail!("agent '{name}' has an empty command");
     }
-    if matches!(spec.command.first(), Some(CommandPart::Group(_))) {
+    if !matches!(spec.command.first(), Some(CommandPart::One(_))) {
         bail!("agent '{name}': the first command element must be the program name, not a group");
     }
     if spec.output == OutputMode::Jsonl && spec.message_path.as_deref().unwrap_or("").is_empty() {
@@ -2022,6 +2027,7 @@ model = "gpt-5.6-sol"
         let a = AgentSpec {
             name: "a".into(),
             command: vec![CommandPart::One("x".into())],
+            policy: None,
             model: None,
             effort: None,
             effort_schedule: EffortSchedule::default(),

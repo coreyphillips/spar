@@ -1,0 +1,34 @@
+# Gemini via Google's Antigravity CLI. Run agy once to sign in.
+# https://antigravity.google/docs/cli/headless/
+command = [
+  "agy",
+  ["--model", "{model}"],
+  ["--effort", "{effort}"],
+  { edit = ["--mode", "accept-edits"] },
+  ["--json-schema", "{schema}"],
+  "--output-format", "json",
+  "-p", "{prompt}",
+]
+# With a schema, response contains the same JSON as structured_output,
+# serialized as a string. Prose calls use response too.
+output = "json"
+message_path = "response"
+search_paths = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+
+# Gemini choices documented for agy models. Leave the user's default intact
+# unless they pick a model explicitly.
+models = [
+  "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+  "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+  "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
+  "gemini-4-neon-xhigh",
+  "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+  "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+  "gemini-4-argon-medium", "gemini-4-argon-high",
+  "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
+  "gemini-3.7-flash-low", "gemini-3.7-flash-medium", "gemini-3.7-flash-high",
+  "gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high",
+  "gemini-3.1-pro-low", "gemini-3.1-pro-high",
+]
+efforts = ["medium", "low", "high", "xhigh", "max"]
+options_note = "For a personal Google sign-in, run 'agy' once. Check available Gemini models with 'agy models'. Effort depends on the model. Omit it for Orchestrator."

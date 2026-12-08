@@ -1,5 +1,38 @@
-# Google Gemini CLI. No native structured output, so spar asks for JSON in the
-# prompt and parses it back out.
-command = ["gemini", ["-m", "{model}"], "-p", "{prompt}"]
-output = "text"
+# Google Gemini CLI with an API key or a supported enterprise account.
+# For a personal Google sign-in use the gemini-agy preset instead.
+# https://geminicli.com/docs/cli/headless/
+command = [
+  "gemini",
+  ["--model", "{model}"],
+  { edit = ["--approval-mode", "auto_edit"] },
+  ["--policy", "{policy_file}"],
+  # This wraps the answer and usage stats. Spar still asks for the schema
+  # in the prompt because the CLI does not enforce one.
+  "--output-format", "json",
+  "-p", "{prompt}",
+]
+output = "json"
+message_path = "response"
 search_paths = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+
+# Headless mode otherwise hides the shell, even for a review's git diff.
+# Match the closing quote of the serialized command so a flag like --output
+# cannot follow a permitted argument. Keep the user's own shell settings.
+policy = '''
+[[rule]]
+toolName = "run_shell_command"
+commandRegex = 'git (diff|show|log|status)( (--(stat|name-only|name-status|oneline|short|no-color|no-ext-diff|no-textconv)?|-[Un][0-9]+|[A-Za-z0-9_./][A-Za-z0-9_./~^-]*))*"'
+decision = "allow"
+priority = 1
+'''
+
+# Aliases and manual choices from the 0.72.1 model picker. The active set
+# depends on authentication, rollout and preview access.
+models = [
+  "auto", "pro", "flash", "flash-lite",
+  "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite",
+  "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools",
+  "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-pro",
+  "gemma-4-31b-it", "gemma-4-26b-a4b-it",
+]
+options_note = "Run 'gemini --list-models' or /model to check available aliases and model IDs. Leave effort unset."

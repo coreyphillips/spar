@@ -1988,6 +1988,115 @@ fn executable(path: &Path, body: &str) {
 }
 
 #[cfg(unix)]
+fn fake_gemini(bin: &Path) {
+    executable(
+        bin,
+        r#"#!/bin/sh
+printf '%s\0' "$@" > "$0.args"
+previous=
+for arg in "$@"; do
+    if [ "$previous" = "--policy" ]; then cat "$arg" > "$0.policy" || exit 1; fi
+    previous=$arg
+done
+case "$*" in
+    *"answer plainly"*) printf '%s\n' '{"response":"plain answer","stats":{}}' ;;
+    *) printf '%s\n' '{"response":"{\"ok\":true}","stats":{}}' ;;
+esac
+"#,
+    );
+}
+
+#[cfg(unix)]
+fn gemini_prompt(bin: &Path, options: &[&str]) -> String {
+    let captured = std::fs::read_to_string(bin.with_extension("args")).unwrap();
+    let mut args: Vec<_> = captured.split_terminator('\0').collect();
+    let prompt = args.pop().unwrap();
+    let mut expected = options.to_vec();
+    if bin.ends_with("gemini") {
+        let path = args[options.len() + 1];
+        assert!(
+            !Path::new(path).exists(),
+            "temporary policy was left behind"
+        );
+        expected.extend(["--policy", path]);
+    }
+    expected.extend(["--output-format", "json", "-p"]);
+    assert_eq!(args, expected);
+    prompt.to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_only_auto_approves_edits_on_editing_calls() {
+    let fx = repo("gemini");
+    let bin = fx.dir.join("gemini");
+    fake_gemini(&bin);
+    let cfg = config::parse(
+        "[agents.gemini]\npreset = \"gemini\"\n[agents.codex]\npreset = \"codex\"\n\
+         [loop.effort_schedule]\nimplement = \"high\"\n",
+    )
+    .unwrap();
+    let agent = Agent::with_bin(cfg.spec("gemini").unwrap().clone(), &bin);
+    let answer = agent
+        .ask("answer plainly", &fx.work, &Default::default())
+        .unwrap();
+    assert_eq!("plain answer", answer);
+    assert!(gemini_prompt(&bin, &[]).ends_with("answer plainly"));
+    let policy = std::fs::read_to_string(bin.with_extension("policy")).unwrap();
+    let rules: toml::Table = toml::from_str(&policy).unwrap();
+    let pattern = rules["rule"][0]["commandRegex"].as_str().unwrap();
+    let allowed = regex::Regex::new(&format!("^{pattern}")).unwrap();
+    assert!(allowed.is_match("git diff --stat origin/main...HEAD\""));
+    assert!(!allowed.is_match("git diff --output=unsafe.txt HEAD\""));
+    assert!(!allowed.is_match("git status && touch file\""));
+
+    let schema = serde_json::json!({"type": "object"});
+    let effort = agent.effort(&cfg, config::Call::Implement);
+    let result: serde_json::Value = agent
+        .edit_json("fix it", &schema, &fx.work, &effort)
+        .unwrap();
+    assert_eq!(result, serde_json::json!({"ok": true}));
+    let prompt = gemini_prompt(&bin, &["--approval-mode", "auto_edit"]);
+    assert!(
+        prompt.contains("fix it")
+            && prompt.ends_with(&serde_json::to_string_pretty(&schema).unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_agy_fallback_preserves_access_and_uses_its_own_model_and_effort() {
+    let fx = repo("geminiagy");
+    let bin = fx.dir.join("agy");
+    fake_gemini(&bin);
+    let cfg = config::parse(
+        "[agents.primary]\ncommand = [\"false\"]\neffort = \"low\"\n\
+         [agents.primary.fallback]\npreset = \"gemini-agy\"\nmodel = \"gemini-4-neon-medium\"\neffort = \"high\"\n\
+         [agents.claude]\npreset = \"claude\"\n",
+    )
+    .unwrap();
+    let mut spec = cfg.spec("primary").unwrap().clone();
+    spec.fallback.as_mut().unwrap().command[0] = CommandPart::One(bin.display().to_string());
+    let agent = Agent::new(spec);
+    let schema = serde_json::json!({"type": "object"});
+    let effort = agent.effort(&cfg, config::Call::Review(1));
+    let result: serde_json::Value = agent
+        .ask_json_alongside("review it", &schema, &fx.work, &effort)
+        .unwrap();
+    assert_eq!(result, serde_json::json!({"ok": true}));
+    let model = &["--model", "gemini-4-neon-medium", "--effort", "high"][..];
+    let inline = schema.to_string();
+    let review = [model, &["--json-schema", &inline]].concat();
+    assert!(gemini_prompt(&bin, &review).ends_with("review it"));
+
+    let effort = agent.effort(&cfg, config::Call::Implement);
+    let answer = agent.edit("answer plainly", &fx.work, &effort).unwrap();
+    assert_eq!("plain answer", answer);
+    let edit = [model, &["--mode", "accept-edits"]].concat();
+    assert!(gemini_prompt(&bin, &edit).ends_with("answer plainly"));
+}
+
+#[cfg(unix)]
 fn spar_with_path(args: &[&str], cwd: &Path, first: &Path) -> (bool, String, String) {
     let mut paths = vec![first.to_path_buf()];
     paths.extend(std::env::split_paths(
@@ -4381,6 +4490,67 @@ fn a_missing_config_says_what_to_do_about_it() {
     assert!(!ok);
     assert!(err.contains("nope.toml"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_selects_either_gemini_preset_in_order_and_lists_the_other_models() {
+    let dir = unique("init-pair");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = [
+        ("SPAR_CLAUDE_BIN", SPAR_BIN),
+        ("SPAR_CODEX_BIN", SPAR_BIN),
+        ("SPAR_GEMINI_BIN", SPAR_BIN),
+        ("SPAR_GEMINI_AGY_BIN", SPAR_BIN),
+        ("SPAR_GROK_BIN", SPAR_BIN),
+    ];
+    for pair in [
+        ["gemini", "codex"],
+        ["claude", "gemini-agy"],
+        ["gemini-agy", "grok"],
+        ["claude", "codex"],
+    ] {
+        let (ok, _, err) = spar_with_env(
+            &["init", "--force", "--agents", pair[0], pair[1]],
+            &dir,
+            &bin,
+        );
+        assert!(ok, "{err}");
+        let path = dir.join("spar.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cfg = config::parse(&text).unwrap();
+        assert_eq!(cfg.first_implementor, pair[0]);
+        assert_eq!(cfg.other(pair[0]), pair[1]);
+        assert!(cfg
+            .agents
+            .iter()
+            .all(|spec| spec.model.is_none() && spec.effort.is_none() && spec.fallback.is_none()));
+        for preset in ["gemini", "gemini-agy"] {
+            let spec: config::AgentSpec = config::load_preset(preset).unwrap().try_into().unwrap();
+            assert!(!spec.models.is_empty());
+            for model in spec.models {
+                assert!(
+                    text.lines()
+                        .any(|line| line.starts_with('#') && line.contains(&model)),
+                    "missing {model}"
+                );
+            }
+        }
+        let (ok, _, err) = spar(&["init", "--update"], &dir);
+        assert!(ok, "{err}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+    for invalid in ["gemini", "unknown-preset"] {
+        let path = dir.join("spar.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let (ok, _, _) = spar_with_env(
+            &["init", "--force", "--agents", "gemini", invalid],
+            &dir,
+            &bin,
+        );
+        assert!(!ok);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -7261,6 +7431,25 @@ fn the_example_config_parses() {
     assert!(cfg.has_agent(&cfg.first_implementor));
 }
 
+#[test]
+fn the_example_lists_every_builtin_model_in_comments() {
+    let comments: Vec<_> = EXAMPLE_CONFIG
+        .lines()
+        .filter_map(|line| line.split_once('#').map(|(_, comment)| comment))
+        .flat_map(str::split_whitespace)
+        .map(|word| word.trim_end_matches(','))
+        .collect();
+    for &(name, raw) in config::BUILTIN_PRESETS {
+        let spec: config::AgentSpec = toml::from_str(raw).unwrap();
+        for model in spec.models {
+            assert!(
+                comments.contains(&model.as_str()),
+                "missing {name} model {model} in spar.example.toml"
+            );
+        }
+    }
+}
+
 /// It also has to keep saying what the code actually does. `deny_unknown_fields`
 /// catches a key the example has and the code dropped; this catches the other
 /// direction, a key the code gained and nobody documented. Both matter: an
@@ -7309,6 +7498,7 @@ fn every_config_option_is_documented_in_the_example() {
             "message_path",
             "message_match",
             "command",
+            "policy",
             "preset",
             "models",
             "efforts",
@@ -7450,6 +7640,10 @@ fn init_update_appends_new_settings_without_touching_the_old_ones() {
     // The appended settings are commented, so nothing takes effect by surprise.
     assert!(after.contains("# followups ="), "{after}");
     assert!(after.contains("# pr_comments ="), "{after}");
+    assert!(after.contains("# preset = \"gemini\""));
+    assert!(after.contains("# preset = \"gemini-agy\""));
+    assert!(after.contains("gemini-3.8-flash"));
+    assert!(after.contains("gemini-4-hydrogen-medium"));
 
     // Still parses, and the value the user set still wins.
     let cfg = spar::config::load(Some(&out)).unwrap();

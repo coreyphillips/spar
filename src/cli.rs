@@ -399,6 +399,10 @@ pub enum Command {
     Init {
         #[arg(long, default_value = "spar.toml")]
         out: PathBuf,
+        /// Pick two installed presets in order, e.g. --agents gemini codex.
+        /// The first one writes the initial implementation.
+        #[arg(long, num_args = 2, value_names = ["FIRST", "SECOND"], conflicts_with = "update")]
+        agents: Vec<String>,
         /// Overwrite an existing config.
         #[arg(long)]
         force: bool,
@@ -824,11 +828,16 @@ fn dispatch(cli: Cli) -> Result<i32> {
             dry_run,
         ),
 
-        Command::Init { out, force, update } => {
+        Command::Init {
+            out,
+            agents,
+            force,
+            update,
+        } => {
             if update {
                 cmd_init_update(&out)
             } else {
-                cmd_init(&out, force)
+                cmd_init(&out, force, &agents)
             }
         }
         Command::Clean {
@@ -2427,7 +2436,8 @@ fn cmd_init_update(out: &Path) -> Result<i32> {
     config::parse(&text).map_err(|e| spar_err!("{} does not parse: {e}", out.display()))?;
 
     let unset = config::unmentioned_options(&text);
-    if unset.is_empty() {
+    let alternatives = alternative_presets(&text);
+    if unset.is_empty() && alternatives.is_empty() {
         println!("{} already mentions every setting.", out.display());
         return Ok(0);
     }
@@ -2436,8 +2446,10 @@ fn cmd_init_update(out: &Path) -> Result<i32> {
     if !text.ends_with('\n') {
         block.push('\n');
     }
-    block.push_str("\n# Added by `spar init --update`: settings this file did not mention,\n");
-    block.push_str("# shown at their defaults. Uncomment one to change it.\n");
+    if !unset.is_empty() {
+        block.push_str("\n# Added by `spar init --update`: settings this file did not mention,\n");
+        block.push_str("# shown at their defaults. Uncomment one to change it.\n");
+    }
     let mut section = "";
     for option in &unset {
         if option.section != section {
@@ -2453,6 +2465,7 @@ fn cmd_init_update(out: &Path) -> Result<i32> {
         block.push_str(&format!("# {} = {}\n", option.key, option.default));
     }
 
+    block.push_str(&alternatives);
     use std::io::Write;
     std::fs::OpenOptions::new()
         .append(true)
@@ -2460,15 +2473,20 @@ fn cmd_init_update(out: &Path) -> Result<i32> {
         .and_then(|mut f| f.write_all(block.as_bytes()))
         .map_err(|e| spar_err!("could not append to {}: {e}", out.display()))?;
 
-    println!(
-        "added {} setting(s) to {} as comments",
-        unset.len(),
-        out.display()
-    );
+    if !unset.is_empty() {
+        println!(
+            "added {} setting(s) to {} as comments",
+            unset.len(),
+            out.display()
+        );
+    }
+    if !alternatives.is_empty() {
+        println!("added commented preset choices to {}", out.display());
+    }
     Ok(0)
 }
 
-fn cmd_init(out: &Path, force: bool) -> Result<i32> {
+fn cmd_init(out: &Path, force: bool, requested: &[String]) -> Result<i32> {
     if out.exists() && !force {
         logging::error(format!(
             "{} already exists. `--update` appends any settings it does not mention, \
@@ -2514,7 +2532,7 @@ fn cmd_init(out: &Path, force: bool) -> Result<i32> {
         }
     }
 
-    if found.len() < 2 {
+    if requested.is_empty() && found.len() < 2 {
         logging::error(format!(
             "need two agent CLIs, found {}. Install another, or write {} by hand using the \
              presets as a reference.",
@@ -2524,11 +2542,26 @@ fn cmd_init(out: &Path, force: bool) -> Result<i32> {
         return Ok(1);
     }
 
-    // Prefer a pair that cannot share blind spots, if one is available.
-    let chosen: Vec<&(String, PathBuf, config::AgentSpec)> = found.iter().take(2).collect();
-    if found.len() > 2 {
+    let lookup = |name: &str| {
+        found.iter().find(|(n, _, _)| n == name).ok_or_else(|| {
+            spar_err!("preset '{name}' is unavailable. Choose a preset marked 'found' above.")
+        })
+    };
+    let chosen = match requested {
+        [] => {
+            let first = &found[0];
+            let second = found
+                .iter()
+                .find(|(name, _, _)| !same_provider(&first.0, name))
+                .unwrap_or(&found[1]);
+            [first, second]
+        }
+        [a, b] if a != b => [lookup(a)?, lookup(b)?],
+        _ => bail!("--agents needs two different preset names"),
+    };
+    if requested.is_empty() && found.len() > 2 {
         log!(
-            "{} agents available, picking {} and {}. Edit {} to change.",
+            "{} agents available, picking {} and {}. Use --agents to choose a pair or edit {}.",
             found.len(),
             chosen[0].0,
             chosen[1].0,
@@ -2544,10 +2577,13 @@ fn cmd_init(out: &Path, force: bool) -> Result<i32> {
          # Uncomment one to change it.\n\n",
     );
     let installed: Vec<&str> = found.iter().map(|(name, _, _)| name.as_str()).collect();
+    let pair = chosen.map(|entry| entry.0.as_str());
+    let backup = suggested_fallback(&pair, &installed);
     for (name, _, spec) in &chosen {
-        text.push_str(&agent_block(name, spec, &installed));
+        text.push_str(&agent_block(name, spec, backup));
     }
     text.push_str(&settings_block(&chosen[0].0));
+    text.push_str(&alternative_presets(&text));
 
     std::fs::write(out, text).map_err(|e| spar_err!("could not write {}: {e}", out.display()))?;
     println!("\nwrote {}", out.display());
@@ -2721,40 +2757,29 @@ fn option_lines(options: &[Setting], value: &dyn Fn(&str) -> String) -> String {
 /// or explains what is missing.
 type Probe = Box<dyn Fn() -> Result<String>>;
 
-/// One agent's block, with the options commented out beside a working value.
-///
-/// The values come from the preset rather than from here, so a CLI that adds a
-/// model is a file edit. They are hints only: nothing validates against them,
-/// because a stale list that refused a model which actually works would be
-/// worse than no hint at all.
-/// The stand in `spar init` suggests for one agent, out of the presets that
-/// make good backups.
-///
-/// Grok Build first, being where Cursor's CLI went; the legacy Cursor CLI
-/// next; gemini last. One that is installed wins over one that is not, since a
-/// suggestion that needs an install before it can be uncommented is a weaker
-/// one.
-///
-/// Never the agent's own preset: a CLI that has just refused is not a stand in
-/// for itself. Never cursor and grok for each other either, because since the
-/// rename they are one vendor's harness on one account, and the refusal or the
-/// exhausted quota that took one out is likely to have taken the other.
-fn suggested_fallback(name: &str, installed: &[&str]) -> &'static str {
-    const BACKUPS: [&str; 3] = ["grok", "cursor", "gemini"];
-    const ONE_VENDOR: [&str; 2] = ["grok", "cursor"];
-    let fits = |backup: &str| {
-        backup != name && !(ONE_VENDOR.contains(&name) && ONE_VENDOR.contains(&backup))
-    };
-    let candidates = || BACKUPS.into_iter().filter(|backup| fits(backup));
-    candidates()
-        .find(|backup| installed.contains(backup))
-        .or_else(|| candidates().next())
-        .unwrap_or("gemini")
+// Two front ends to the same provider make a poor automatic pairing. A
+// backup also needs to be independent of the agent it could end up reviewing.
+fn same_provider(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            ("cursor" | "grok", "cursor" | "grok")
+                | ("gemini" | "gemini-agy", "gemini" | "gemini-agy")
+        )
 }
 
-fn agent_block(name: &str, spec: &config::AgentSpec, installed: &[&str]) -> String {
-    let mut out = format!("[agents.{name}]\npreset = \"{name}\"\n");
+fn suggested_fallback(pair: &[&str; 2], installed: &[&str]) -> &'static str {
+    const BACKUPS: [&str; 6] = ["grok", "cursor", "gemini", "gemini-agy", "claude", "codex"];
+    BACKUPS
+        .into_iter()
+        .filter(|backup| !pair.iter().any(|name| same_provider(name, backup)))
+        .min_by_key(|backup| !installed.contains(backup))
+        .expect("two agents cannot cover all four providers")
+}
 
+/// Hints only. The CLI decides which models an account can use.
+fn model_options(spec: &config::AgentSpec) -> String {
+    let mut out = String::new();
     // Only what the preset has hints for. An option with none used to be
     // written as `# effort = "..."`, and a placeholder is not a working value:
     // the line fails the moment somebody takes the file at its word and
@@ -2785,6 +2810,39 @@ fn agent_block(name: &str, spec: &config::AgentSpec, installed: &[&str]) -> Stri
         out.push_str(&format!("# {key} = \"{suggested}\"\n"));
     }
 
+    out
+}
+
+/// Keep the choices visible even when init found two other CLIs first.
+/// Only built-in data goes into this reference. A local override can have
+/// arbitrary commands and its own hints in the active agent block.
+fn alternative_presets(text: &str) -> String {
+    const HEADER: &str = "# Other built-in presets for either agent or a fallback";
+    if text.lines().any(|line| line == HEADER) {
+        return String::new();
+    }
+    let mut out = String::new();
+    for &(name, raw) in config::BUILTIN_PRESETS {
+        let spec: config::AgentSpec = toml::from_str(raw).expect("valid built-in preset");
+        let options = model_options(&spec);
+        if options.is_empty() || text.contains(options.trim()) {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str(&format!("\n{HEADER}\n"));
+            out.push_str(&wrap_comment(
+                "Keep the table header. Copy one preset and its optional settings into that table, replacing the old preset, model and effort. Check the CLI is installed with `spar doctor`.",
+            ));
+        }
+        out.push_str(&format!("\n# preset = \"{name}\"\n{options}"));
+    }
+    out
+}
+
+fn agent_block(name: &str, spec: &config::AgentSpec, backup: &str) -> String {
+    let mut out = format!("[agents.{name}]\npreset = \"{name}\"\n");
+    out.push_str(&model_options(spec));
+
     // The value from the spec, not a number typed here, for the reason the
     // [loop] block learned: a second copy of a default is the one that goes
     // stale.
@@ -2795,7 +2853,6 @@ fn agent_block(name: &str, spec: &config::AgentSpec, installed: &[&str]) -> Stri
     ));
     out.push_str(&format!("# timeout = {}\n", spec.timeout));
 
-    let backup = suggested_fallback(name, installed);
     out.push('\n');
     out.push_str(&wrap_comment(
         "A stand in for when this CLI refuses, stalls, or runs out of quota. It answers in place \
@@ -4304,7 +4361,7 @@ mod agent_block_tests {
     /// uncommenting it passes `...` to the CLI as a real setting.
     #[test]
     fn an_option_with_no_hints_is_left_out_rather_than_guessed_at() {
-        let block = agent_block("cursor", &spec(&["composer-2.5", "auto"], &[]), &[]);
+        let block = agent_block("cursor", &spec(&["composer-2.5", "auto"], &[]), "grok");
         assert!(!block.contains("..."), "{block}");
         assert!(!block.contains("effort"), "{block}");
         assert!(block.contains("# model = \"composer-2.5\""), "{block}");
@@ -4314,28 +4371,27 @@ mod agent_block_tests {
     /// setting never mentions one.
     #[test]
     fn only_the_options_that_follow_are_introduced() {
-        let model_only = agent_block("cursor", &spec(&["auto"], &[]), &[]);
+        let model_only = agent_block("cursor", &spec(&["auto"], &[]), "grok");
         assert!(model_only.contains("Omit model to use"), "{model_only}");
         assert!(!model_only.contains("Omit effort"), "{model_only}");
 
-        let both = agent_block("claude", &spec(&["fable"], &["high"]), &[]);
+        let both = agent_block("claude", &spec(&["fable"], &["high"]), "grok");
         assert!(both.contains("Omit model to use"), "{both}");
         assert!(both.contains("Omit effort to use"), "{both}");
     }
 
-    /// A preset with no hints at all still has to produce a loadable block,
-    /// which is every preset that has never listed any: gemini and aider.
+    /// A preset with no hints at all still has to produce a loadable block.
     #[test]
     fn a_preset_with_no_hints_still_writes_a_usable_block() {
-        let block = agent_block("gemini", &spec(&[], &[]), &[]);
+        let block = agent_block("aider", &spec(&[], &[]), "grok");
         assert!(!block.contains("..."), "{block}");
         assert!(!block.contains("Omit"), "{block}");
         assert!(
-            block.starts_with("[agents.gemini]\npreset = \"gemini\"\n"),
+            block.starts_with("[agents.aider]\npreset = \"aider\"\n"),
             "{block}"
         );
         // What the block does still carry is unaffected.
-        assert!(block.contains("[agents.gemini.fallback]"), "{block}");
+        assert!(block.contains("[agents.aider.fallback]"), "{block}");
         assert!(block.contains("# timeout = "), "{block}");
     }
 
@@ -4346,7 +4402,7 @@ mod agent_block_tests {
         let mut spec = spec(&["a"], &[]);
         spec.timeout = 7200;
         assert!(
-            agent_block("custom", &spec, &[]).contains("# timeout = 7200"),
+            agent_block("custom", &spec, "grok").contains("# timeout = 7200"),
             "the generator kept its own copy"
         );
     }
@@ -4354,8 +4410,10 @@ mod agent_block_tests {
     /// Alternatives are named, and a single choice is not dressed up as one.
     #[test]
     fn alternatives_are_listed_only_when_there_are_any() {
-        assert!(agent_block("a", &spec(&["one", "two"], &[]), &[]).contains("One of: one | two."));
-        let single = agent_block("b", &spec(&["only"], &[]), &[]);
+        assert!(
+            agent_block("a", &spec(&["one", "two"], &[]), "grok").contains("One of: one | two.")
+        );
+        let single = agent_block("b", &spec(&["only"], &[]), "grok");
         assert!(!single.contains("One of:"), "{single}");
     }
 
@@ -4366,7 +4424,7 @@ mod agent_block_tests {
     fn the_presets_note_is_said_once() {
         let mut spec = spec(&["m1", "m2"], &["e1", "e2"]);
         spec.options_note = Some("Check the current sets with: mytool --help".into());
-        let block = agent_block("mytool", &spec, &[]);
+        let block = agent_block("mytool", &spec, "grok");
         assert_eq!(
             1,
             block.matches("Check the current sets").count(),
@@ -4374,36 +4432,28 @@ mod agent_block_tests {
         );
     }
 
-    /// Grok Build is where Cursor's CLI went, so it leads, but a backup that is
-    /// already installed beats one that is not.
     #[test]
-    fn the_suggested_fallback_prefers_one_that_is_installed() {
-        assert_eq!("grok", suggested_fallback("codex", &["claude", "codex"]));
-        assert_eq!(
-            "grok",
-            suggested_fallback("codex", &["codex", "cursor", "grok"])
-        );
-        assert_eq!("cursor", suggested_fallback("codex", &["codex", "cursor"]));
-        assert_eq!(
-            "gemini",
-            suggested_fallback("claude", &["claude", "gemini"])
-        );
-    }
-
-    /// Since the rename, cursor and grok are one vendor on one account: what
-    /// took one out probably took the other.
-    #[test]
-    fn cursor_and_grok_never_stand_in_for_each_other() {
-        assert_eq!("gemini", suggested_fallback("grok", &["cursor", "grok"]));
-        assert_eq!("gemini", suggested_fallback("cursor", &["cursor", "grok"]));
-        assert_eq!("grok", suggested_fallback("gemini", &["gemini"]));
+    fn backups_prefer_an_installed_cli_independent_of_both_agents() {
+        let pair = ["claude", "codex"];
+        assert_eq!("grok", suggested_fallback(&pair, &pair));
+        assert_eq!("grok", suggested_fallback(&pair, &["cursor", "grok"]));
+        assert_eq!("cursor", suggested_fallback(&pair, &["cursor"]));
+        assert_eq!("gemini", suggested_fallback(&pair, &["gemini"]));
+        assert_eq!("gemini-agy", suggested_fallback(&pair, &["gemini-agy"]));
+        let installed = ["gemini", "gemini-agy", "grok", "cursor", "codex"];
+        for google in ["gemini", "gemini-agy"] {
+            for other in ["cursor", "grok"] {
+                assert_eq!("codex", suggested_fallback(&[google, other], &installed));
+            }
+        }
     }
 
     #[test]
     fn the_block_names_the_suggested_fallback() {
-        let block = agent_block("codex", &spec(&[], &[]), &["codex", "cursor"]);
-        assert!(block.contains("# preset = \"cursor\""), "{block}");
-        let block = agent_block("codex", &spec(&[], &[]), &["codex", "grok"]);
-        assert!(block.contains("# preset = \"grok\""), "{block}");
+        let block = agent_block("codex", &spec(&[], &[]), "gemini");
+        assert!(
+            block.contains("# [agents.codex.fallback]\n# preset = \"gemini\""),
+            "{block}"
+        );
     }
 }

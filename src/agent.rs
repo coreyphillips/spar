@@ -380,8 +380,20 @@ impl Agent {
     /// whole, so omitting `model` drops `--model` with it rather than passing
     /// an empty string that the CLI would reject or, worse, accept.
     pub fn render(&self, values: &Placeholders) -> Result<Vec<String>> {
+        self.render_for(values, Access::Read)
+    }
+
+    fn arguments(&self, access: Access) -> impl Iterator<Item = &CommandPart> {
+        self.spec
+            .command
+            .iter()
+            .skip(1)
+            .filter(move |part| access == Access::Edit || !matches!(part, CommandPart::Edit { .. }))
+    }
+
+    fn render_for(&self, values: &Placeholders, access: Access) -> Result<Vec<String>> {
         let mut out = vec![self.resolve_bin()?.display().to_string()];
-        for part in self.spec.command.iter().skip(1) {
+        for part in self.arguments(access) {
             let mut rendered = Vec::new();
             let mut skip = false;
             for arg in part.args() {
@@ -406,9 +418,11 @@ impl Agent {
     /// Either form counts: a path for a CLI that reads the schema from disk, or
     /// the schema itself for one that takes it as an argument.
     pub fn supports_schema(&self) -> bool {
-        self.spec
-            .command
-            .iter()
+        self.supports_schema_for(Access::Read)
+    }
+
+    fn supports_schema_for(&self, access: Access) -> bool {
+        self.arguments(access)
             .flat_map(|p| p.args())
             .any(|a| a.contains("{schema_file}") || a.contains("{schema}"))
     }
@@ -457,6 +471,14 @@ impl Agent {
         // the choice when one is given; with none, any object will do.
         let path = self.spec.message_path.as_deref().unwrap_or("");
         let wanted = &self.spec.message_match;
+        // Some CLIs return an empty or partial response alongside a terminal
+        // error. It must reach the fallback, even if the command exited zero.
+        if let Some(reason) = self.response_error(&objects) {
+            return Err(SparError::call_failed(format!(
+                "agent '{}' failed: {reason}",
+                self.spec.name
+            )));
+        }
         let answer = objects
             .iter()
             .rev()
@@ -511,6 +533,17 @@ impl Agent {
         Ok(messages.join("\n").trim().to_string())
     }
 
+    /// Gemini CLI nests its reason under error.message. Antigravity reports
+    /// a string beside the terminal status. Neither is a typed JSONL event.
+    fn response_error<'a>(&self, objects: &'a [Value]) -> Option<&'a str> {
+        if self.spec.message_path.as_deref() != Some("response") {
+            return None;
+        }
+        let error = objects.last()?.get("error")?;
+        let reason = error.get("message").unwrap_or(error).as_str()?.trim();
+        (!reason.is_empty()).then_some(reason)
+    }
+
     /// Why an event stream says it failed, in words rather than as JSON.
     ///
     /// The reason a CLI gives is a field inside the event, not the event, and
@@ -541,7 +574,11 @@ impl Agent {
         let reasons = match self.spec.output {
             OutputMode::Jsonl => self.error_events(&out.stdout),
             OutputMode::Json if self.reads_a_json_field() => {
-                error_reasons(&json_objects(&out.stdout))
+                let objects = json_objects(&out.stdout);
+                match self.response_error(&objects) {
+                    Some(reason) => vec![reason.to_string()],
+                    None => error_reasons(&objects),
+                }
             }
             _ => Vec::new(),
         };
@@ -683,8 +720,15 @@ impl Agent {
             SystemVia::Placeholder => prompt.to_string(),
             SystemVia::Prompt => format!("{system}\n\n{prompt}"),
         };
+        let policy = self
+            .spec
+            .policy
+            .as_ref()
+            .map(|text| TempInput::write("policy", "toml", text.as_bytes()))
+            .transpose()?;
         let values = Placeholders {
             prompt: Some(body),
+            policy_file: policy.as_ref().map(|p| p.path().display().to_string()),
             system: Some(system),
             model: self.spec.model.clone(),
             effort: effort
@@ -695,7 +739,7 @@ impl Agent {
             schema_file: schema_file.map(|p| p.display().to_string()),
             schema: schema.map(str::to_string),
         };
-        let argv = self.render(&values)?;
+        let argv = self.render_for(&values, access)?;
         // `check(false)` so the whole output is still in hand when the call
         // fails: `proc::run` would hand back a tail of it as a message, and a
         // tail of an event stream is the part this agent can read least.
@@ -924,9 +968,9 @@ impl Agent {
         effort: &Effort,
         access: Access,
     ) -> Result<T> {
-        let text = if self.supports_schema() {
+        let text = if self.supports_schema_for(access) {
             let inline = serde_json::to_string(schema).unwrap_or_default();
-            let file = TempJson::write(schema)?;
+            let file = TempInput::write("schema", "json", &serde_json::to_vec_pretty(schema)?)?;
             self.ask_inner(
                 prompt,
                 cwd,
@@ -1445,6 +1489,8 @@ pub struct Placeholders {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cwd: Option<String>,
+    /// A temporary TOML file containing the preset's tool policy.
+    pub policy_file: Option<String>,
     /// A path to the schema, for a CLI that reads one from disk.
     pub schema_file: Option<String>,
     /// The schema itself, for a CLI that takes it as an argument.
@@ -1459,6 +1505,7 @@ impl Placeholders {
             "model" => self.model.as_deref(),
             "effort" => self.effort.as_deref(),
             "cwd" => self.cwd.as_deref(),
+            "policy_file" => self.policy_file.as_deref(),
             "schema_file" => self.schema_file.as_deref(),
             "schema" => self.schema.as_deref(),
             _ => None,
@@ -1473,12 +1520,13 @@ impl Placeholders {
     /// copied verbatim, so a prompt that quotes `{model}` reaches the agent as
     /// written instead of being rewritten or dropping the argument.
     fn substitute(&self, arg: &str) -> Option<String> {
-        const KEYS: [&str; 7] = [
+        const KEYS: [&str; 8] = [
             "prompt",
             "system",
             "model",
             "effort",
             "cwd",
+            "policy_file",
             "schema_file",
             "schema",
         ];
@@ -1596,17 +1644,17 @@ fn error_reasons(events: &[Value]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Temporary schema file
+// Temporary CLI inputs
 // ---------------------------------------------------------------------------
 
-/// A schema written somewhere the CLI can read it, removed when it goes out of
-/// scope even if the agent call fails.
-struct TempJson {
+/// Keep schemas and tool policies outside the checkout and remove them even
+/// if the command fails. Never follow an existing link in the temp directory.
+struct TempInput {
     path: PathBuf,
 }
 
-impl TempJson {
-    fn write(value: &Value) -> Result<Self> {
+impl TempInput {
+    fn write(kind: &str, extension: &str, contents: &[u8]) -> Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1616,12 +1664,23 @@ impl TempJson {
             .unwrap_or(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "spar-schema-{}-{nanos}-{unique}.json",
+            "spar-{kind}-{}-{nanos}-{unique}.{extension}",
             std::process::id()
         ));
-        std::fs::write(&path, serde_json::to_vec_pretty(value)?)
-            .map_err(|e| spar_err!("could not write a schema file to {}: {e}", path.display()))?;
-        Ok(Self { path })
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|e| spar_err!("could not create {}: {e}", path.display()))?;
+        let input = Self { path };
+        file.write_all(contents)
+            .map_err(|e| spar_err!("could not write {}: {e}", input.path.display()))?;
+        Ok(input)
     }
 
     fn path(&self) -> &Path {
@@ -1629,7 +1688,7 @@ impl TempJson {
     }
 }
 
-impl Drop for TempJson {
+impl Drop for TempInput {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -1807,6 +1866,7 @@ mod tests {
         AgentSpec {
             name: "test".into(),
             command,
+            policy: None,
             model: None,
             effort: None,
             effort_schedule: crate::config::EffortSchedule::default(),
@@ -2126,6 +2186,22 @@ mod tests {
         let text = err.message();
         assert!(text.contains("Run `grok login` first"), "{text}");
         assert!(text.contains("could not answer"), "{text}");
+    }
+
+    #[test]
+    fn gemini_errors_take_precedence_over_a_partial_response() {
+        let agent = json_agent(Some("response"));
+        for output in [
+            r#"{"error":{"code":429,"message":"out of quota"},"response":"partial"}"#,
+            r#"{"status":"ERROR","response":"","error":"out of quota"}"#,
+        ] {
+            let err = agent.extract(output).unwrap_err();
+            assert_eq!(ErrorKind::CallFailed, err.kind());
+            assert!(err.message().contains("out of quota"), "{err}");
+            let failed = agent.call_failure(&["cli".into()], &failed(output, ""));
+            assert!(failed.message().contains("out of quota"), "{failed}");
+            assert!(!failed.message().contains("response"), "{failed}");
+        }
     }
 
     #[test]
@@ -3506,6 +3582,7 @@ mod schema_placeholder_tests {
         AgentSpec {
             name: "claude".into(),
             command,
+            policy: None,
             model: None,
             effort: None,
             effort_schedule: crate::config::EffortSchedule::default(),

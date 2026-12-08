@@ -43,7 +43,7 @@ const DASHES: &str = r"[\x{2011}-\x{2015}\x{2E3A}\x{2E3B}]";
 const VENDORS: &str = concat!(
     r"claude|anthropic|codex|openai|chatgpt|gpt[-\s]?[0-9o]|copilot|cursor",
     r"|\bgrok\b|\bx\.?ai\b",
-    r"|gemini|aider|devin|llama|an? ai\b|\bais?\b",
+    r"|gemini|\bantigravity\b|aider|devin|llama|an? ai\b|\bais?\b",
 );
 
 /// A trailer line naming a tool or a vendor.

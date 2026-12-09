@@ -717,7 +717,7 @@ pub struct LoopCfg {
 impl Default for LoopCfg {
     fn default() -> Self {
         Self {
-            max_rounds: 3,
+            max_rounds: 4,
             auto_merge: false,
             first_implementor: None,
             base_branch: "main".into(),
@@ -1943,7 +1943,7 @@ model = "gpt-5.6-sol"
             !cfg.loop_cfg.file_nits,
             "a filed nit is somebody else's triage queue"
         );
-        assert_eq!(3, cfg.loop_cfg.max_rounds);
+        assert_eq!(4, cfg.loop_cfg.max_rounds);
         assert_eq!(
             Followups::Local,
             cfg.loop_cfg.followups,

@@ -148,7 +148,7 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 # Without a message_path, json is the same as text: all of stdout.
 
 [loop]
-max_rounds        = 3        # in the custody loop, review rounds ONE invocation
+max_rounds        = 4        # in the custody loop, review rounds ONE invocation
                              # may spend asking for changes. A full-budget run
                              # may use one extra closing pass. In `spar review`,
                              # this selects up to three phases: independent

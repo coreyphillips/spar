@@ -113,24 +113,25 @@ pub fn review() -> Value {
                         },
                         "problem": {
                             "type": ["string", "null"],
-                            "description": "Only when in_scope is false, null otherwise. What is wrong, with the specifics: the function, the call it does not make, the condition it does not check. Name things in backticks. This becomes the Problem section of an issue somebody picks up cold, so write what they need rather than what fits on a line."
+                            "description": "Only when in_scope is false or upstream is set, null otherwise. What is wrong, with the specifics: the function, the call it does not make, the condition it does not check. Name things in backticks. This becomes the Problem section of an issue somebody picks up cold, so write what they need rather than what fits on a line."
                         },
                         "reproduction": {
                             "type": ["string", "null"],
-                            "description": "Only when in_scope is false, null otherwise. Numbered steps to reproduce it, then a short 'Actual result:' list of what happens. If part of what happens is correct and only part is the defect, say which, so nobody chases the wrong thing."
+                            "description": "Only when in_scope is false or upstream is set, null otherwise. Numbered steps to reproduce it, then a short 'Actual result:' list of what happens. If part of what happens is correct and only part is the defect, say which, so nobody chases the wrong thing."
                         },
                         "impact": {
                             "type": ["string", "null"],
-                            "description": "Only when in_scope is false, null otherwise. What it costs somebody: what an operator or a user can do, or loses, because of this. One short paragraph."
+                            "description": "Only when in_scope is false or upstream is set, null otherwise. What it costs somebody: what an operator or a user can do, or loses, because of this. One short paragraph."
                         },
                         "expected": {
                             "type": ["string", "null"],
-                            "description": "Only when in_scope is false, null otherwise. What it should do instead, as a list of requirements specific enough to implement and to test. Say if the behaviour predates this branch."
+                            "description": "Only when in_scope is false or upstream is set, null otherwise. What it should do instead, as a list of requirements specific enough to implement and to test. Say if the behaviour predates this branch."
                         },
                         "in_scope": {
                             "type": "boolean",
                             "description": "False only for a real defect that exists, that this PR did not cause, and that is worth somebody stopping to fix. It becomes a tracked item a maintainer has to read and triage, so the bar is a defect, not an observation. A thorough reviewer can always find something adjacent; that is not a reason to file it. If you are not sure it is worth a maintainer's time, say your piece in the finding and label it non-blocking."
-                        }
+                        },
+                        "upstream": upstream_field()
                     },
                     "required": [
                         "severity",
@@ -138,6 +139,7 @@ pub fn review() -> Value {
                         "detail",
                         "file",
                         "in_scope",
+                        "upstream",
                         "problem",
                         "reproduction",
                         "impact",
@@ -150,9 +152,115 @@ pub fn review() -> Value {
     })
 }
 
+/// What a dependency is called, where its source lives and which version is
+/// in use: the three things anybody filing on its tracker needs, and the ones
+/// that decide whether spar may file there at all.
+fn upstream_properties() -> Value {
+    json!({
+        "package": {
+            "type": "string",
+            "description": "The dependency as this repository's manifest names it: the crate, package, module, or action."
+        },
+        "repository": {
+            "type": "string",
+            "description": "Where the dependency's source is hosted, as its own metadata says: the repository field of its Cargo.toml, package.json, pyproject.toml or equivalent, such as https://github.com/owner/name. Read it, do not guess it: a wrong one files the report on somebody else's tracker. Empty string if you could not find it."
+        },
+        "version": {
+            "type": "string",
+            "description": "The version this repository resolves, from the lockfile when there is one. Empty string if you could not tell."
+        }
+    })
+}
+
+/// The `upstream` field of a finding.
+fn upstream_field() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "description": "Null unless the defect is in a dependency's own code rather than in how this repository uses it, and you confirmed that in the dependency's source rather than from its symptoms here. That is rare, so this is nearly always null. When set, the finding is recorded with that project: on its tracker when this repository's owner maintains it, otherwise in a local note for a person to take upstream. Fill problem, reproduction, impact and expected for whoever maintains it, who will not have this repository in front of them. in_scope and severity still say what it means for this pull request: a defect this change has to work around is in scope.",
+        "properties": upstream_properties(),
+        "required": ["package", "repository", "version"]
+    })
+}
+
+/// `implementation()` with room to report a defect found in a dependency.
+///
+/// Only the call that implements an issue is asked. That is where a defect in
+/// a dependency is met, since it is the call that runs the code, and every
+/// other caller of `implementation()` would be asking for something it then
+/// drops.
+pub fn with_upstream(mut schema: Value) -> Value {
+    let mut item = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": upstream_properties(),
+        "required": ["package", "repository", "version", "title", "problem", "reproduction", "expected", "workaround"]
+    });
+    let props = &mut item["properties"];
+    props["title"] = json!({
+        "type": "string",
+        "description": "Under 80 characters. State the dependency's defect, not this repository's symptom of it."
+    });
+    props["problem"] = json!({
+        "type": "string",
+        "description": "What is wrong in the dependency's code, with the specifics: the function, the input, the case it does not handle. Written for its maintainer, who has never seen this repository."
+    });
+    props["reproduction"] = json!({
+        "type": "string",
+        "description": "Numbered steps that reproduce it using the dependency alone where you can, then what actually happens."
+    });
+    props["expected"] = json!({
+        "type": "string",
+        "description": "What the dependency should do instead."
+    });
+    props["workaround"] = json!({
+        "type": ["string", "null"],
+        "description": "What this change does about it, if anything, so the workaround can come out once the dependency is fixed. Null if nothing."
+    });
+    schema["properties"]["upstream"] = json!({
+        "type": "array",
+        "items": item,
+        "description": "Defects you confirmed in a dependency's own code while doing this, as opposed to in how this repository uses it. Each is recorded with that project, on its tracker when this repository's owner maintains it, otherwise in a local note for a person to take upstream. Confirm it in the dependency's source before you report it. Empty when there are none, which is nearly always."
+    });
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.push(json!("upstream"));
+    }
+    schema
+}
+
+/// `review()` without the `upstream` field, for a review whose findings are
+/// posted rather than recorded, where nothing would act on it.
+pub fn without_upstream(mut schema: Value) -> Value {
+    let item = "/properties/findings/items";
+    if let Some(props) = schema
+        .pointer_mut(&format!("{item}/properties"))
+        .and_then(Value::as_object_mut)
+    {
+        props.remove("upstream");
+    }
+    if let Some(required) = schema
+        .pointer_mut(&format!("{item}/required"))
+        .and_then(Value::as_array_mut)
+    {
+        required.retain(|name| name != "upstream");
+    }
+    for part in ["problem", "reproduction", "impact", "expected"] {
+        let path = format!("{item}/properties/{part}/description");
+        if let Some(said) = schema.pointer_mut(&path) {
+            if let Some(text) = said.as_str() {
+                *said = json!(text.replace(
+                    ONLY_OUT_OF_SCOPE,
+                    "Only when in_scope is false, null otherwise. "
+                ));
+            }
+        }
+    }
+    schema
+}
+
 /// The prefix `review()` puts on each part of a bug report, which only an out
 /// of scope finding fills there.
-const ONLY_OUT_OF_SCOPE: &str = "Only when in_scope is false, null otherwise. ";
+const ONLY_OUT_OF_SCOPE: &str = "Only when in_scope is false or upstream is set, null otherwise. ";
 
 /// `review()` for a pull request that has already merged.
 ///
@@ -1022,6 +1130,11 @@ pub fn all() -> Vec<(&'static str, Value)> {
             "review_with_criteria",
             with_criteria(review(), CriteriaVoice::Reviewer),
         ),
+        (
+            "implementation_with_upstream",
+            with_upstream(implementation()),
+        ),
+        ("review_without_upstream", without_upstream(review())),
         ("recheck", recheck()),
         ("response", response()),
         ("own_fix", own_fix()),
@@ -1047,9 +1160,14 @@ mod tests {
     /// Yield every object schema, however deeply nested.
     fn objects(node: &Value, path: String, out: &mut Vec<(String, Value)>) {
         if let Some(map) = node.as_object() {
-            if map.get("type").and_then(Value::as_str) == Some("object")
-                && map.contains_key("properties")
-            {
+            // A nullable object spells its type as a list, and is held to the
+            // same rules as any other.
+            let is_object = match map.get("type") {
+                Some(Value::String(t)) => t == "object",
+                Some(Value::Array(ts)) => ts.iter().any(|t| t == "object"),
+                _ => false,
+            };
+            if is_object && map.contains_key("properties") {
                 out.push((path.clone(), node.clone()));
                 if let Some(props) = map.get("properties").and_then(Value::as_object) {
                     for (key, child) in props {
@@ -1180,6 +1298,7 @@ mod tests {
             reproduction: Some("r".into()),
             impact: Some("i".into()),
             expected: Some("e".into()),
+            upstream: Some(crate::model::Upstream::default()),
             ..Finding::default()
         };
         let held: Vec<String> = serde_json::to_value(&populated)
@@ -1435,6 +1554,55 @@ mod tests {
                 "a Disposition holds `{field}`, unasked for"
             );
         }
+    }
+
+    /// The implementor is asked for a dependency's defect in the shape it is
+    /// read back in, and a review that only posts is not asked at all.
+    #[test]
+    fn upstream_is_asked_where_it_is_acted_on() {
+        use crate::model::{Implementation, Review};
+        let asked = with_upstream(implementation());
+        let item = &asked["properties"]["upstream"]["items"]["properties"];
+        let work: Implementation = serde_json::from_value(json!({
+            "upstream": [{
+                "package": "widget", "repository": "https://github.com/acme/widget",
+                "version": "1.2.3", "title": "t", "problem": "p", "reproduction": "r",
+                "expected": "e", "workaround": null
+            }]
+        }))
+        .unwrap();
+        let held = serde_json::to_value(&work.upstream[0]).unwrap();
+        for field in held.as_object().unwrap().keys() {
+            assert!(
+                item.get(field).is_some(),
+                "an UpstreamBug holds `{field}`, unasked for"
+            );
+        }
+        assert_eq!(
+            "acme",
+            crate::upstream::Target::parse(&work.upstream[0].upstream.repository)
+                .unwrap()
+                .owner
+        );
+        assert!(implementation()["properties"].get("upstream").is_none());
+
+        let posted = without_upstream(review());
+        let finding = &posted["properties"]["findings"]["items"];
+        assert!(finding["properties"].get("upstream").is_none());
+        assert!(!finding["required"].to_string().contains("upstream"));
+        assert!(!finding.to_string().contains("upstream is set"));
+        let review: Review = serde_json::from_value(json!({
+            "verdict": "approve", "next_action": "merge", "summary": "", "findings": [{
+                "severity": "non-blocking", "title": "t", "detail": "d", "file": "",
+                "in_scope": false, "problem": "p", "reproduction": null, "impact": null,
+                "expected": null, "upstream": {"package": "widget", "repository": "", "version": ""}
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            "widget",
+            review.findings[0].upstream.as_ref().unwrap().package
+        );
     }
 
     #[test]

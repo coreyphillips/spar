@@ -61,6 +61,11 @@ reviewer reads that cold, with nothing but the diff and a link to the issue:
 say what you found wrong, what the change does about it, and how they confirm
 it for themselves. Say what you actually ran, not what could be run.
 
+If you confirm a defect in a dependency's own code, in its source and not only
+from its symptoms here, report it in upstream. It is recorded with that
+project, so write it for its maintainer. Work around it here only when the
+issue needs you to, and say so.
+
 If after reading the code you conclude this issue should not be implemented,
 make no changes and set not_worth_doing, with the reason.";
 
@@ -103,6 +108,12 @@ time, say your piece in the finding and label it non-blocking.
 Reviewing one issue should not manufacture ten more. If you find yourself with
 several out of scope findings, keep the ones that would bite somebody and drop
 the rest.
+
+Set upstream only for a defect you confirmed is in a dependency's own code,
+in its source and not only from its symptoms here, rather than in how this
+repository uses it. It is recorded with that project instead of this one.
+in_scope still says what it means for this pull request: a defect this change
+has to work around is in scope.
 
 What each label means for what happens next, so you can choose it knowing:
 - blocking: the author answers it this round, or you fix it yourself, and the
@@ -793,9 +804,12 @@ fn implement_and_review(
     let criteria = tracker::criteria(issue.body_text());
     let prompt = implement_prompt(number, &item.title, &issue.url, &body, &criteria);
     let implementation_schema = if criteria.is_empty() {
-        schema::implementation()
+        schema::with_upstream(schema::implementation())
     } else {
-        schema::with_criteria(schema::implementation(), schema::CriteriaVoice::Author)
+        schema::with_criteria(
+            schema::with_upstream(schema::implementation()),
+            schema::CriteriaVoice::Author,
+        )
     };
     let worktree_baseline = repo.worktree_baseline(work_dir)?;
     let answer: Result<Implementation> = implementor.edit_json(
@@ -841,6 +855,10 @@ fn implement_and_review(
         }
         Err(e) => return Err(e),
     };
+
+    // Before the decline, since a defect in a dependency is as often the
+    // reason not to change this repository as something met along the way.
+    crate::upstream::record_reported(repo, cfg, &work.upstream, number, state);
 
     if work.not_worth_doing {
         repo.refuse_unrepresented_tracked_changes(work_dir, &worktree_baseline)?;
@@ -1157,6 +1175,7 @@ fn resume_inner(
     state.pr = Some(pr.url.clone());
     if let Some(s) = &saved {
         state.filed = s.filed.clone();
+        state.upstream = s.upstream.clone();
         if state_matches_head {
             state.disputes = s.disputes.clone();
             state.noted = s.noted.clone();
@@ -1395,6 +1414,7 @@ fn review_loop(
         // out of rounds would otherwise drop these on the floor. Filing
         // deduplicates by title, so repeats across rounds are free.
         file_out_of_scope(repo, &review.findings, ctx.subject, state, cfg);
+        record_in_scope_upstream(repo, &review.findings, ctx.subject, state, cfg);
         file_nonblocking(repo, &review.findings, ctx.subject, state, cfg);
         remove_findings(&mut state.noted, &blocking);
 
@@ -1934,6 +1954,7 @@ fn close_out(
     };
 
     file_out_of_scope(repo, &pass.findings, ctx.subject, state, cfg);
+    record_in_scope_upstream(repo, &pass.findings, ctx.subject, state, cfg);
     file_nonblocking(repo, &pass.findings, ctx.subject, state, cfg);
 
     let blocking = blocking_findings(&pass.findings);
@@ -2273,6 +2294,7 @@ fn persist(
         pr_head: published_head.to_string(),
         ledger: ledger.clone(),
         filed: state.filed.clone(),
+        upstream: state.upstream.clone(),
         open_findings: open_findings.to_vec(),
         disputes: state.disputes.clone(),
         noted: state.noted.clone(),
@@ -3051,11 +3073,21 @@ fn apply_dispositions(
                     .clone()
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| d.reasoning.clone());
-                let recorded = file_followup(repo, &new_title, &new_body, subject, cfg, state);
-                if let Some(url) = recorded.url() {
-                    state.filed.push(url.to_string());
-                    filed.push(url.to_string());
-                }
+                // A point traced into a dependency was already recorded there,
+                // and an issue number on that project must not join a wave here.
+                let body = issue_report(source);
+                let recorded = match record_upstream(repo, source, &body, subject, state, cfg) {
+                    Some(recorded) => recorded,
+                    None => {
+                        let recorded =
+                            file_followup(repo, &new_title, &new_body, subject, cfg, state);
+                        if let Some(url) = recorded.url() {
+                            state.filed.push(url.to_string());
+                            filed.push(url.to_string());
+                        }
+                        recorded
+                    }
+                };
                 // Settled like a refutation, because it ends the same way: the
                 // code will not change for this point on this branch. Without
                 // the entry the reviewer keeping the PR raises it again next
@@ -3182,7 +3214,7 @@ fn external_followup_write_paused(destination: Followups, state: &IssueRun) -> b
     destination == Followups::Issues && state.followup_writes_uncertain
 }
 
-fn failed_followup(state: &mut IssueRun, error: &SparError) -> Followup {
+pub(crate) fn failed_followup(state: &mut IssueRun, error: &SparError) -> Followup {
     if error.kind() == ErrorKind::UncertainWrite {
         state.followup_writes_uncertain = true;
         if !state
@@ -3245,11 +3277,11 @@ pub fn file_followup_found(
     }
     // A backstop against a run that will not stop finding things. Silent
     // truncation is not on offer: what was dropped is said out loud.
-    if state.filed.len() >= cfg.loop_cfg.max_followups {
+    if state.recorded_followups() >= cfg.loop_cfg.max_followups {
         logwarn!(
             "already recorded {} follow-ups, not recording '{}'. Raise max_followups if you want \
              them all.",
-            state.filed.len(),
+            state.recorded_followups(),
             style::title(title, &repo.style)
         );
         return Followup::Dropped("this run had already recorded as many follow-ups as it may");
@@ -3478,6 +3510,17 @@ fn file_out_of_scope(
 ) {
     for finding in findings.iter().filter(|f| !f.in_scope) {
         let body = issue_report(finding);
+        if let Some(recorded) = record_upstream(repo, finding, &body, subject, state, cfg) {
+            if finding.severity != Severity::Nit || matches!(recorded, Followup::Recorded(_)) {
+                settle_upstream(
+                    state,
+                    finding,
+                    &recorded,
+                    unique_stable_finding(findings, finding),
+                );
+            }
+            continue;
+        }
         let recorded = file_followup(repo, &finding.title, &body, subject, cfg, state);
         if finding.severity != Severity::Nit || matches!(recorded, Followup::Recorded(_)) {
             record_nonblocking_outcome_with_match(
@@ -3487,6 +3530,65 @@ fn file_out_of_scope(
                 unique_stable_finding(findings, finding),
             );
         }
+    }
+}
+
+/// Record a finding traced into a dependency's own code with that project,
+/// when it was and that is where it goes. `None` leaves it to the caller's
+/// usual path. A nit goes there only when nits are filed at all.
+fn record_upstream(
+    repo: &Repo,
+    finding: &Finding,
+    body: &str,
+    subject: i64,
+    state: &mut IssueRun,
+    cfg: &Config,
+) -> Option<Followup> {
+    let upstream = finding.upstream.as_ref()?;
+    if finding.severity == Severity::Nit && !cfg.loop_cfg.file_nits {
+        return None;
+    }
+    let found = format!("Found while working on #{subject}.");
+    crate::upstream::record(repo, cfg, upstream, &finding.title, body, &found, state)
+}
+
+/// Settle an out of scope point that went to a dependency, the way a filed
+/// follow-up is settled, without putting it on the list a later wave works:
+/// an issue number there is one in this repository.
+fn settle_upstream(
+    state: &mut IssueRun,
+    finding: &Finding,
+    outcome: &Followup,
+    allow_stable_fallback: bool,
+) {
+    forget_dispute(state, finding, allow_stable_fallback);
+    if matches!(outcome, Followup::Recorded(_)) {
+        forget_noted(state, finding, allow_stable_fallback);
+    } else {
+        remember_noted(state, finding, allow_stable_fallback);
+    }
+}
+
+/// Record with the dependency every in scope blocking finding traced into one.
+/// `file_nonblocking` records the others, in place of a follow-up here.
+///
+/// The finding still runs its course here, since this pull request may have to
+/// work around it, but the fix that lasts is the dependency's, and only its
+/// maintainers can make it. Recording deduplicates, so a point raised again
+/// next round costs a lookup and nothing more.
+fn record_in_scope_upstream(
+    repo: &Repo,
+    findings: &[Finding],
+    subject: i64,
+    state: &mut IssueRun,
+    cfg: &Config,
+) {
+    for finding in findings
+        .iter()
+        .filter(|f| f.in_scope && f.severity == Severity::Blocking && f.upstream.is_some())
+    {
+        let body = issue_report(finding);
+        record_upstream(repo, finding, &body, subject, state, cfg);
     }
 }
 
@@ -3532,6 +3634,14 @@ fn file_nonblocking(
 ) {
     for finding in findings {
         if !finding.in_scope || finding.severity == Severity::Blocking {
+            continue;
+        }
+        let report = issue_report(finding);
+        if let Some(recorded) = record_upstream(repo, finding, &report, subject, state, cfg) {
+            if finding.severity == Severity::NonBlocking {
+                let stable = unique_stable_finding(findings, finding);
+                settle_upstream(state, finding, &recorded, stable);
+            }
             continue;
         }
         let should_file = match finding.severity {
@@ -3736,6 +3846,7 @@ fn outcome_comment_with_unread(
             let criteria = criteria_rulings(state, style);
             if state.disputes.is_empty()
                 && state.filed.is_empty()
+                && state.upstream.is_empty()
                 && state.noted.is_empty()
                 && criteria.is_none()
             {
@@ -3891,6 +4002,17 @@ fn outcome_comment_with_unread(
     if !state.filed.is_empty() {
         let refs: Vec<String> = state.filed.iter().map(|u| as_reference(u)).collect();
         out.push(format!("Filed separately: {}", refs.join(", ")));
+    }
+    if !state.upstream.is_empty() {
+        let refs: Vec<String> = state
+            .upstream
+            .iter()
+            .map(|entry| crate::upstream::reference(entry))
+            .collect();
+        out.push(format!(
+            "Recorded with the dependency it is in: {}",
+            refs.join(", ")
+        ));
     }
 
     Some(out.join("\n\n"))
@@ -4589,6 +4711,12 @@ fn apply_optional_dispositions(
                 forget_noted(state, finding, unique);
             }
             Action::FiledIssue => {
+                let report = issue_report(finding);
+                if let Some(recorded) = record_upstream(repo, finding, &report, subject, state, cfg)
+                {
+                    settle_upstream(state, finding, &recorded, unique);
+                    continue;
+                }
                 let title = disposition
                     .new_issue_title
                     .clone()
@@ -7552,6 +7680,52 @@ mod followup_restraint_tests {
         }
     }
 
+    /// A point recorded with a dependency is settled like a filed follow-up,
+    /// but stays off `filed`: a number there is one in this repository, and a
+    /// later wave would work this repository's #12 for another project's #12.
+    #[test]
+    fn a_point_recorded_upstream_is_settled_without_joining_a_wave() {
+        let point = finding(Severity::NonBlocking, "Parser drops a header", false);
+        let mut state = IssueRun::new(1, "t");
+        remember_noted(&mut state, &point, true);
+        assert_eq!(1, state.noted.len());
+
+        settle_upstream(
+            &mut state,
+            &point,
+            &Followup::Recorded("https://github.com/acme/lib/issues/12".into()),
+            true,
+        );
+        assert!(state.noted.is_empty(), "{:?}", state.noted);
+        assert!(state.filed.is_empty(), "{:?}", state.filed);
+
+        settle_upstream(&mut state, &point, &Followup::Failed, true);
+        assert_eq!(1, state.noted.len(), "a failed record is still reported");
+    }
+
+    /// The outcome comment names what went to a dependency in a form that
+    /// links to the right repository.
+    #[test]
+    fn the_outcome_names_what_went_upstream_by_its_repository() {
+        let mut state = IssueRun::new(1, "t");
+        state.upstream = vec![
+            "https://github.com/acme/lib/issues/12".into(),
+            "note: lib: Parser drops a header".into(),
+        ];
+        let comment = outcome_comment(
+            &state,
+            &Ledger::new(),
+            &Ending::OutOfRounds,
+            &Style::default(),
+        )
+        .unwrap_or_default();
+        assert!(
+            comment.contains("acme/lib#12, note: lib: Parser drops a header"),
+            "{comment}"
+        );
+        assert!(!comment.contains("Filed separately: #12"), "{comment}");
+    }
+
     /// The defaults are what let one issue spawn ten, which spawned more. A
     /// thorough reviewer always finds improvements; not gating a merge is not
     /// the same as deserving somebody's triage queue.
@@ -7822,6 +7996,7 @@ mod issue_report_tests {
                  current branch."
                     .into(),
             ),
+            upstream: None,
         }
     }
 

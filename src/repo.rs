@@ -7038,6 +7038,112 @@ impl Repo {
     }
 }
 
+impl Repo {
+    /// Issues on another repository that GitHub's search finds for a title's
+    /// words, open and closed. `target` is `HOST/OWNER/NAME`, the form gh's
+    /// `--repo` takes.
+    ///
+    /// One call where filing here makes two, because the exact check here
+    /// reads the hundred newest issues, and on a project somebody else runs
+    /// those are unlikely to include the one being looked for.
+    pub fn search_issues_in(&self, target: &str, title: &str) -> Result<Vec<ExistingIssue>> {
+        let query: String = title
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | '\n' | '\r'))
+            .take(120)
+            .collect();
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.issues_in(target, &["--search", query.trim()])
+    }
+
+    /// The hundred newest issues on another repository, open and closed, or
+    /// those `search` finds there.
+    fn issues_in(&self, target: &str, search: &[&str]) -> Result<Vec<ExistingIssue>> {
+        #[derive(Deserialize)]
+        struct Row {
+            number: i64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            url: String,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            state: String,
+        }
+        let mut args = vec![
+            "issue", "list", "--repo", target, "--state", "all", "--limit", "100",
+        ];
+        args.extend_from_slice(search);
+        args.extend_from_slice(&["--json", "number,title,url,body,state"]);
+        let text = self.gh(&args)?;
+        let rows: Vec<Row> = serde_json::from_str(text.trim())
+            .map_err(|e| spar_err!("unexpected issue list on {target}: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ExistingIssue {
+                number: row.number,
+                url: row.url,
+                title: row.title,
+                body: row.body.unwrap_or_default(),
+                open: row.state.eq_ignore_ascii_case("open"),
+            })
+            .collect())
+    }
+
+    /// File an issue on another repository. The title and body are written as
+    /// given, so clean them first.
+    ///
+    /// A creation gh reports as failed, or as succeeded without a URL, is
+    /// looked for before it is called either, the way one here is. It is looked
+    /// for among the newest issues rather than by search, since search indexes
+    /// a new issue only after a delay and would call a landed one failed.
+    pub fn create_issue_in(&self, target: &str, title: &str, body: &str) -> Result<String> {
+        let created = self.gh(&[
+            "issue", "create", "--repo", target, "--title", title, "--body", body,
+        ]);
+        let result = match created {
+            Ok(url) if issue_url_has_number(&url) => Ok(url.trim().to_string()),
+            created => {
+                let found = self.issues_in(target, &[]).map(|rows| {
+                    rows.into_iter()
+                        .find(|row| row.title == title && row.body == body)
+                });
+                reconcile_issue_creation(title, created, found)
+            }
+        };
+        self.record_write(result)
+    }
+
+    /// Whether GitHub says the authenticated user can push to a repository on
+    /// `host`. False when it cannot say, so an unanswered question is never
+    /// taken as permission.
+    pub fn can_push_to(&self, host: &str, owner: &str, name: &str) -> bool {
+        let path = format!("repos/{owner}/{name}");
+        self.gh_try(&[
+            "api",
+            &path,
+            "--hostname",
+            host,
+            "--jq",
+            ".permissions.push",
+        ])
+        .trim()
+            == "true"
+    }
+
+    /// `public`, `internal` or `private`, as GitHub says a repository on
+    /// `host` is seen, or whatever else it answers. Empty when it cannot say.
+    pub fn visibility_of(&self, host: &str, owner: &str, name: &str) -> String {
+        let path = format!("repos/{owner}/{name}");
+        self.gh_try(&["api", &path, "--hostname", host, "--jq", ".visibility"])
+            .trim()
+            .to_ascii_lowercase()
+    }
+}
+
 /// An issue that already covers what spar was about to file.
 #[derive(Debug, Clone)]
 pub struct ExistingIssue {
@@ -7394,6 +7500,13 @@ impl Repo {
         self.root.join(STATE_DIR).join("followups.md")
     }
 
+    /// Notes on defects in a dependency's own code, for a project spar does
+    /// not file on. Nothing reads it back: what to do with each is a person's
+    /// call, since it goes to somebody else's tracker.
+    pub fn upstream_notes_path(&self) -> PathBuf {
+        self.root.join(STATE_DIR).join("upstream.md")
+    }
+
     /// Where `spar brainstorm` writes a session unless told otherwise.
     ///
     /// Under the state directory, so it is kept out of the repository's own
@@ -7666,43 +7779,14 @@ impl Repo {
     /// issue that now exists for it.
     pub fn append_local_followup(&self, title: &str, body: &str) -> Followup {
         let path = self.followups_path();
-        let heading = format!("## {}", title.trim());
-        for seen in [&path, &self.worked_followups_path()] {
-            if let Ok(existing) = std::fs::read_to_string(seen) {
-                if has_heading(&existing, title) {
-                    logdim!("follow-up already noted: {title}");
-                    return Followup::Covered(format!("note: {}", title.trim()));
-                }
-            }
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        use std::io::Write;
-        // The caller already stamped the provenance into the body. Adding
-        // "From #N." here as well printed it twice, in two different wordings.
-        //
-        // The marker above the heading is what makes the entry boundary
-        // unambiguous to the parser, since the body's own sections are written
-        // at the same heading level as the title.
-        let entry = format!("{FOLLOWUP_MARKER}\n{heading}\n\n{}\n\n", body.trim());
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            Ok(mut file) => match file.write_all(entry.as_bytes()) {
-                Ok(()) => Followup::Recorded(format!("note: {}", title.trim())),
-                Err(e) => {
-                    logdim!("could not write {}: {e}", path.display());
-                    Followup::Failed
-                }
-            },
-            Err(e) => {
-                logdim!("could not write {}: {e}", path.display());
-                Followup::Failed
-            }
-        }
+        append_note(&path, &[&path, &self.worked_followups_path()], title, body)
+    }
+
+    /// Note a defect in a dependency's own code in `.spar/upstream.md`, unless
+    /// a note with this title is already there.
+    pub fn append_upstream_note(&self, title: &str, body: &str) -> Followup {
+        let path = self.upstream_notes_path();
+        append_note(&path, &[&path], title, body)
     }
 
     /// Record what `spar followup` did with an entry, and why.
@@ -10778,6 +10862,49 @@ pub fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
 /// for "Retry loop" against "## Retry loop never terminates", which is a
 /// different defect, and the new one was dropped with a line saying it was
 /// already noted.
+/// Append a `## title` entry to a markdown queue, unless one of `seen` already
+/// has it. A write that did not happen is reported as such rather than as a
+/// duplicate, because the caller settles the point on the answer.
+fn append_note(path: &Path, seen: &[&PathBuf], title: &str, body: &str) -> Followup {
+    let heading = format!("## {}", title.trim());
+    for seen in seen {
+        if let Ok(existing) = std::fs::read_to_string(seen) {
+            if has_heading(&existing, title) {
+                logdim!("already noted: {title}");
+                return Followup::Covered(format!("note: {}", title.trim()));
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::io::Write;
+    // The caller already stamped the provenance into the body. Adding
+    // "From #N." here as well printed it twice, in two different wordings.
+    //
+    // The marker above the heading is what makes the entry boundary
+    // unambiguous to the parser, since the body's own sections are written
+    // at the same heading level as the title.
+    let entry = format!("{FOLLOWUP_MARKER}\n{heading}\n\n{}\n\n", body.trim());
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(mut file) => match file.write_all(entry.as_bytes()) {
+            Ok(()) => Followup::Recorded(format!("note: {}", title.trim())),
+            Err(e) => {
+                logdim!("could not write {}: {e}", path.display());
+                Followup::Failed
+            }
+        },
+        Err(e) => {
+            logdim!("could not write {}: {e}", path.display());
+            Followup::Failed
+        }
+    }
+}
+
 pub fn has_heading(text: &str, title: &str) -> bool {
     let wanted = title.trim().to_lowercase();
     if wanted.is_empty() {
@@ -11274,6 +11401,7 @@ mod tests {
             pr_head: "abc123".into(),
             ledger: Ledger::new(),
             filed: Vec::new(),
+            upstream: Vec::new(),
             open_findings: Vec::new(),
             disputes: Vec::new(),
             noted: Vec::new(),
@@ -13344,6 +13472,7 @@ mod tests {
             pr_head: "abc123".into(),
             ledger: Ledger::new(),
             filed: vec![],
+            upstream: Vec::new(),
             open_findings: vec![Finding {
                 severity: Severity::Blocking,
                 title: "Unchecked error".into(),

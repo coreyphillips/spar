@@ -736,6 +736,74 @@ pub struct Finding {
     /// What it should do instead.
     #[serde(default)]
     pub expected: Option<String>,
+    /// The dependency whose own code the defect is in, when it is in one.
+    /// Such a defect is recorded with that project rather than this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Upstream>,
+}
+
+/// A dependency a defect was traced into: what this repository calls it, where
+/// its source lives, and which version is in use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upstream {
+    /// The name this repository's manifest gives it: a crate, a package, a
+    /// module.
+    #[serde(default, deserialize_with = "de_string")]
+    pub package: String,
+    /// Where its source is hosted, as its own metadata says: a URL or
+    /// `owner/name`. Empty when the reporter could not find it.
+    #[serde(default, deserialize_with = "de_string")]
+    pub repository: String,
+    /// The version this repository resolves. Empty when unknown.
+    #[serde(default, deserialize_with = "de_string")]
+    pub version: String,
+}
+
+/// A defect the implementor found in a dependency while doing the work.
+///
+/// The implementor is the one most likely to meet one, since it is the one
+/// running the code, and before this it could only work around it quietly or
+/// mention it in the notes, where nothing recorded it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpstreamBug {
+    #[serde(flatten)]
+    pub upstream: Upstream,
+    /// Under 80 characters, stating the defect.
+    #[serde(default, deserialize_with = "de_string")]
+    pub title: String,
+    /// What is wrong in the dependency, with the specifics.
+    #[serde(default, deserialize_with = "de_string")]
+    pub problem: String,
+    /// Steps to reproduce it, and what happens.
+    #[serde(default, deserialize_with = "de_string")]
+    pub reproduction: String,
+    /// What it should do instead.
+    #[serde(default, deserialize_with = "de_string")]
+    pub expected: String,
+    /// What this change does about it, if anything.
+    #[serde(default)]
+    pub workaround: Option<String>,
+}
+
+impl UpstreamBug {
+    /// The report, under the headings a bug report has, in the order somebody
+    /// reads one.
+    pub fn report(&self) -> String {
+        [
+            ("Problem", Some(self.problem.as_str())),
+            ("Reproduction", Some(self.reproduction.as_str())),
+            ("Expected behavior", Some(self.expected.as_str())),
+            ("Workaround", self.workaround.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(heading, text)| {
+            text.map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("## {heading}\n\n{t}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    }
 }
 
 impl Default for Finding {
@@ -756,6 +824,7 @@ impl Default for Finding {
             reproduction: None,
             impact: None,
             expected: None,
+            upstream: None,
         }
     }
 }
@@ -1132,6 +1201,10 @@ pub struct Implementation {
     /// criteria, which is why an empty list is not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub criteria: Vec<CriterionStatus>,
+    /// Defects found in a dependency's own code while doing the work. Asked
+    /// for only by the call that implements an issue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream: Vec<UpstreamBug>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1315,6 +1388,14 @@ pub struct IssueRun {
     pub disputes: Vec<Dispute>,
     #[serde(default)]
     pub filed: Vec<String>,
+    /// Defects in a dependency's own code this run recorded with that project:
+    /// an issue on its tracker, or a note in `.spar/upstream.md`.
+    ///
+    /// Apart from `filed` on purpose. An issue number there is one in this
+    /// repository, and a later wave works it, so another project's #12 in that
+    /// list would have this run working this repository's #12.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream: Vec<String>,
     /// The review or comment this run put on the pull request, when GitHub
     /// said where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1356,6 +1437,7 @@ impl IssueRun {
             rounds: 0,
             disputes: Vec::new(),
             filed: Vec::new(),
+            upstream: Vec::new(),
             posted: None,
             noted: Vec::new(),
             notes: Vec::new(),
@@ -1363,6 +1445,12 @@ impl IssueRun {
             ticks_criteria: false,
             followup_writes_uncertain: false,
         }
+    }
+
+    /// Follow-ups this run recorded anywhere, here or with a dependency, which
+    /// is what `max_followups` caps.
+    pub fn recorded_followups(&self) -> usize {
+        self.filed.len() + self.upstream.len()
     }
 
     /// Whether this outcome counts as the run having done its job.
@@ -1404,6 +1492,9 @@ pub struct PersistedState {
     pub ledger: Ledger,
     #[serde(default)]
     pub filed: Vec<String>,
+    /// `IssueRun::upstream`, kept so a resumed run still reports it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_findings: Vec<Finding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

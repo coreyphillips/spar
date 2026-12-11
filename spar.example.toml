@@ -225,7 +225,17 @@ followups         = "local"  # issues | local | none. Where a follow-up goes.
                              # works that file: it screens each note against
                              # the code as it is now, files the ones that still
                              # hold, and takes them out of the queue.
-file_non_blocking = false    # file a non-blocking finding as a follow-up. Off,
+upstream          = "issues" # issues | local | off. A defect whose cause is in
+                             # a dependency's own code belongs on that
+                             # project's tracker, not this one. issues files it
+                             # there when you maintain the project and notes the
+                             # rest in .spar/upstream.md for you to take
+                             # upstream yourself. local notes every one. off
+                             # treats it like any other follow-up.
+maintained        = []       # projects spar may file on, as "owner/name" or
+                             # "owner/*". One under this repository's owner
+                             # counts unlisted when GitHub says you can push.
+file_non_blocking = false   # file a non-blocking finding as a follow-up. Off,
                              # and this is the setting that stops a run breeding:
                              # with it on, one issue produced ten follow-ups,
                              # four of which produced more. Not gating a merge is

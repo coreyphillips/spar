@@ -2633,6 +2633,8 @@ const LOOP_OPTIONS: &[Setting] = &[
     (false, "worktrees", "Isolate each issue in its own git worktree, and run each read-only call, such as triage or drafting an issue, in a throwaway checkout of HEAD so another agent working in the main checkout cannot fail it. Set false to work in the main checkout."),
     (false, "close_skipped", "Close an issue both reviewers declined, after posting the shared reasoning. A tracking issue is left open whatever this says."),
     (false, "followups", "Where a follow-up goes. issues files them, local writes .spar/followups.md and leaves the tracker alone, none drops them. `spar followup` works that file."),
+    (false, "upstream", "Where a defect whose cause is in a dependency's own code goes. issues files it on that project's tracker when you maintain it and notes the rest in .spar/upstream.md, local notes every one there, off treats it like any other follow-up. followups = \"none\" drops these too."),
+    (true, "maintained", "Projects spar may file a dependency's defect on, as \"owner/name\" or \"owner/*\". A project under this repository's owner counts without being listed when GitHub says you can push to it. Anything else is noted in .spar/upstream.md for you to take upstream."),
     (true, "file_non_blocking", "File a non-blocking finding as a follow-up. Off, because not gating a merge is not the same as deserving somebody's triage queue."),
     (true, "max_followups", "Most follow-ups one run may record before it stops and says what it dropped. A backstop, not a target. `spar followup` is bounded by --limit instead."),
     (true, "max_split_parts", "Most parts `spar split` will make out of one issue or pull request. A backstop against a queue nobody asked for, not a target, and what it holds back is said out loud. A part is never itself split, so if one is still too big, `spar split <part>` is one command away."),
@@ -3155,6 +3157,17 @@ fn report_with(
              Set followups = \"issues\" to file them."
         );
     }
+    let noted = results
+        .iter()
+        .flat_map(|r| r.upstream.iter())
+        .filter(|entry| crate::upstream::is_note(entry))
+        .count();
+    if noted > 0 {
+        println!(
+            "\n{noted} defect(s) in a dependency you do not maintain noted in .spar/upstream.md, \
+             for you to take upstream. List the project under maintained to have spar file there."
+        );
+    }
     if let Some(summary) = spend::summary(&spent) {
         println!("\n{summary}");
     }
@@ -3188,6 +3201,9 @@ pub(crate) fn print_outcome(r: &IssueRun, spent: &[spend::Spent]) {
     }
     for url in &r.filed {
         println!("       filed {url}");
+    }
+    for entry in &r.upstream {
+        println!("       upstream {entry}");
     }
     for dispute in &r.disputes {
         println!(

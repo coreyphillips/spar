@@ -69,8 +69,10 @@ confirm it, say so and label it non-blocking.
 
 Fill problem, reproduction, impact and expected for every finding, since each
 one becomes an issue. Set in_scope=false for a real defect at HEAD that this
-pull request did not bring in. next_action is not used in this mode; set it to
-hand_back.
+pull request did not bring in. Set upstream only for a defect you confirmed is
+in a dependency's own code, not in how this repository uses it; it is then
+recorded with that project instead. next_action is not used in this mode; set
+it to hand_back.
 
 This call reads and nothing else. Do not edit the code, do not commit, and do
 not push. The other reviewer is working in this same checkout right now. Put
@@ -277,17 +279,32 @@ fn record(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], re
     let mut outcomes: Vec<(usize, Followup)> = Vec::new();
     for &i in &picked {
         let j = &judged[i];
-        let recorded = file_followup_found(
-            repo,
-            &j.finding.title,
-            &report_for(j, read),
-            &found_line(j, read),
-            cfg,
-            state,
-        );
-        if let Followup::Recorded(url) = &recorded {
-            state.filed.push(url.clone());
-        }
+        let report = report_for(j, read);
+        let found = found_line(j, read);
+        // Traced into a dependency: recorded with that project, and kept off
+        // the list of this repository's issues.
+        let upstream = j.finding.upstream.as_ref().and_then(|upstream| {
+            crate::upstream::record(
+                repo,
+                cfg,
+                upstream,
+                &j.finding.title,
+                &report,
+                &found,
+                state,
+            )
+        });
+        let recorded = match upstream {
+            Some(recorded) => recorded,
+            None => {
+                let recorded =
+                    file_followup_found(repo, &j.finding.title, &report, &found, cfg, state);
+                if let Followup::Recorded(url) = &recorded {
+                    state.filed.push(url.clone());
+                }
+                recorded
+            }
+        };
         outcomes.push((i, recorded));
     }
     disputes(repo, state, judged);
@@ -358,6 +375,38 @@ fn hold(repo: &Repo, cfg: &Config, state: &mut IssueRun, judged: &[Judged], read
     );
     if picked.is_empty() {
         log!("PR #{}: dry run, nothing to record", read.number);
+        return;
+    }
+    // A queue entry cannot name the dependency, so filing it would put it here.
+    let (left_out, picked): (Vec<usize>, Vec<usize>) = picked.into_iter().partition(|&i| {
+        judged[i]
+            .finding
+            .upstream
+            .as_ref()
+            .is_some_and(|u| crate::upstream::elsewhere(repo, cfg, u))
+    });
+    if !left_out.is_empty() {
+        log!(
+            "PR #{}: {} finding{} traced into a dependency left out of the draft. A run \
+             without --dry-run records {} with the dependency.",
+            read.number,
+            left_out.len(),
+            plural(left_out.len()),
+            if left_out.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if picked.is_empty() {
+        // An earlier dry run's draft may hold these as findings here, and
+        // replaying it would file them on this repository.
+        let path = repo.merged_review_draft_path(read.number);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                logwarn!(
+                    "could not remove {}, so do not file it: {e}",
+                    path.display()
+                );
+            }
+        }
         return;
     }
     let mut queue = String::new();

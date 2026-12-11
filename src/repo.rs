@@ -3236,9 +3236,8 @@ impl Repo {
             // A fork has no remote here to track it, so its branch is
             // fetched into a ref of spar's own.
             PushTarget::Fork(fork) => {
-                let start_ref = format!("refs/spar/fork/{head}");
-                let refspec = format!("+refs/heads/{head}:{start_ref}");
-                self.git(&["fetch", "--no-tags", &fork.url, &refspec])
+                let start_ref = self
+                    .fetch_into_spar_ref(&fork.url, "fork", &head)
                     .map_err(unfetched)?;
                 (start_ref.clone(), start_ref, target.describe(&head))
             }
@@ -3288,6 +3287,28 @@ impl Repo {
         self.record_branch(&local, "pr", pr.number);
         self.set_up_worktree(&path, &format!("worktree for PR #{}", pr.number))?;
         Ok((path, head))
+    }
+
+    /// Fetch `branch` from `url`, which has no remote here to track it, into
+    /// `refs/spar/<namespace>/<branch>`, and return that ref.
+    ///
+    /// Nothing prunes these refs when a branch is deleted, and git cannot
+    /// create `release/current` while `release` exists, or the other way
+    /// round. Each only copies a remote branch, so any in the way is deleted.
+    fn fetch_into_spar_ref(&self, url: &str, namespace: &str, branch: &str) -> Result<String> {
+        let root = format!("refs/spar/{namespace}/");
+        let local = format!("{root}{branch}");
+        let held = self.git(&["for-each-ref", "--format=%(refname)", &root])?;
+        // Untrimmed: a ref name can end in Unicode whitespace.
+        for stale in held.lines() {
+            if refs_collide(stale, &local) {
+                // A symbolic ref is deleted itself, not the branch it names.
+                self.git(&["update-ref", "--no-deref", "-d", stale])?;
+            }
+        }
+        let refspec = format!("+refs/heads/{branch}:{local}");
+        self.git(&["fetch", "--no-tags", url, &refspec])?;
+        Ok(local)
     }
 
     /// A retry needs a fresh checkout, not permission to delete ignored data.
@@ -5353,14 +5374,9 @@ impl Repo {
         let Some(tip) = remote_head_oid(&listed, &live_ref)? else {
             return Ok(None);
         };
-        let local = format!("refs/spar/fork/{branch}");
-        self.git(&[
-            "fetch",
-            "--no-tags",
-            &fork.url,
-            &format!("+{live_ref}:{local}"),
-        ])
-        .map_err(unreadable)?;
+        let local = self
+            .fetch_into_spar_ref(&fork.url, "fork", branch)
+            .map_err(unreadable)?;
         let ahead = self.commit_count_checked(&self.root, &local, base);
         let held = match ahead {
             Ok(0) => true,
@@ -10710,6 +10726,27 @@ pub fn merged_ref(number: i64) -> String {
     format!("refs/spar/merged-{number}")
 }
 
+/// Whether two refs cannot both exist because one would be a directory
+/// holding the other, as `a/b` and `a/b/c` would. Case is ignored, because a
+/// case-insensitive filesystem also keeps `A/b/c` out of a loose `a/b`.
+/// Lowercasing alone keeps `ς` and `σ` apart, and uppercasing first keeps `ẞ`
+/// and `ß` apart, but the filesystem treats each pair as one name.
+fn refs_collide(a: &str, b: &str) -> bool {
+    let fold = |s: &str| -> String {
+        s.chars()
+            .flat_map(char::to_lowercase)
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let nested = |outer: &str, inner: &str| {
+        fold(inner)
+            .strip_prefix(&fold(outer))
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    nested(a, b) || nested(b, a)
+}
+
 fn short_oid(oid: &str) -> &str {
     oid.get(..7).unwrap_or(oid)
 }
@@ -14333,6 +14370,132 @@ mod tests {
         assert!(test_git(&origin, &["branch", "--list", "issue-7"])
             .trim()
             .is_empty());
+    }
+
+    #[test]
+    fn refs_collide_only_when_one_would_hold_the_other() {
+        assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/a/b"));
+        assert!(refs_collide("refs/spar/fork/a/b/c", "refs/spar/fork/a"));
+        assert!(refs_collide("refs/spar/fork/a", "refs/spar/fork/A/b"));
+        assert!(refs_collide("refs/spar/fork/ς", "refs/spar/fork/σ/current"));
+        assert!(refs_collide("refs/spar/fork/ẞ", "refs/spar/fork/ß/current"));
+        assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a"));
+        assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/A"));
+        assert!(!refs_collide("refs/spar/fork/a", "refs/spar/fork/a-b"));
+        assert!(!refs_collide("refs/spar/fork/a/b", "refs/spar/fork/a/c"));
+    }
+
+    /// Spar's copy of a branch outlives the branch, and must not stop the
+    /// next one nested under its name, or holding it, from being fetched.
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_deleted_on_the_remote_does_not_block_one_nested_under_its_name() {
+        let (_fixture, repo, work, _origin, fork) = denied_fixture("nested-ref", true);
+        let url = fork.to_str().unwrap();
+        let publish = |from: &str, to: &str| {
+            test_git(
+                &work,
+                &["push", "-q", url, &format!("{from}:refs/heads/{to}")],
+            );
+        };
+        let delete = |branch: &str| test_git(&work, &["push", "-q", url, "--delete", branch]);
+        let tip = |name: &str| test_git(&work, &["rev-parse", name]);
+
+        for namespace in ["fork", "base"] {
+            publish("main", "release");
+            let release = repo.fetch_into_spar_ref(url, namespace, "release").unwrap();
+            delete("release");
+            publish("issue-7", "release/current");
+
+            let current = repo
+                .fetch_into_spar_ref(url, namespace, "release/current")
+                .unwrap();
+
+            assert_eq!(format!("refs/spar/{namespace}/release/current"), current);
+            assert_eq!(tip("issue-7"), tip(&current));
+            assert!(!repo.exact_ref_exists_checked(&work, &release).unwrap());
+
+            delete("release/current");
+            publish("main", "release");
+            repo.fetch_into_spar_ref(url, namespace, "release").unwrap();
+            assert_eq!(tip("main"), tip(&release));
+            assert!(!repo.exact_ref_exists_checked(&work, &current).unwrap());
+            delete("release");
+        }
+        // Each namespace only clears its own refs.
+        assert!(repo
+            .exact_ref_exists_checked(&work, "refs/spar/fork/release")
+            .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_ref_in_the_way_is_deleted_without_the_branch_it_names() {
+        let (_fixture, repo, work, _origin, fork) = denied_fixture("nested-symref", true);
+        let url = fork.to_str().unwrap();
+        test_git(
+            &work,
+            &[
+                "symbolic-ref",
+                "refs/spar/fork/release",
+                "refs/heads/issue-7",
+            ],
+        );
+        test_git(
+            &work,
+            &["push", "-q", url, "main:refs/heads/release/current"],
+        );
+
+        repo.fetch_into_spar_ref(url, "fork", "release/current")
+            .unwrap();
+
+        assert!(repo
+            .exact_ref_exists_checked(&work, "refs/heads/issue-7")
+            .unwrap());
+    }
+
+    /// The reported case: an earlier checkin of a pull request from `release`
+    /// on the fork, then one from `release/current`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_pull_request_checks_out_past_a_stale_ref_for_a_deleted_branch() {
+        let (_fixture, repo, work, _origin, fork) = denied_fixture("nested-pr", true);
+        let main = test_git(&work, &["rev-parse", "main"]);
+        test_git(
+            &work,
+            &["update-ref", "refs/spar/fork/release", main.trim()],
+        );
+        test_git(
+            &work,
+            &[
+                "push",
+                "-q",
+                fork.to_str().unwrap(),
+                "issue-7:refs/heads/release/current",
+            ],
+        );
+        test_git(&work, &["checkout", "-q", "main"]);
+        let target = PushTarget::Fork(repo.fork.get().unwrap().clone());
+        let pr = PrView {
+            number: 32,
+            url: String::new(),
+            title: String::new(),
+            body: String::new(),
+            head_ref_name: "release/current".into(),
+            base_ref_name: "main".into(),
+            state: "OPEN".into(),
+            closing_issues_references: Vec::new(),
+            is_cross_repository: true,
+            head_repository_owner: None,
+            head_repository: None,
+        };
+
+        let (path, _) = repo.worktree_for_pr(&pr, &target).unwrap();
+
+        assert_eq!(
+            test_git(&work, &["rev-parse", "issue-7"]),
+            test_git(&path, &["rev-parse", "HEAD"])
+        );
     }
 
     #[cfg(unix)]

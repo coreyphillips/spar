@@ -422,9 +422,15 @@ impl Agent {
     }
 
     fn supports_schema_for(&self, access: Access) -> bool {
+        self.uses_placeholder("schema_file", access) || self.uses_placeholder("schema", access)
+    }
+
+    /// True when the template, as rendered for `access`, asks for `key`.
+    fn uses_placeholder(&self, key: &str, access: Access) -> bool {
+        let token = format!("{{{key}}}");
         self.arguments(access)
             .flat_map(|p| p.args())
-            .any(|a| a.contains("{schema_file}") || a.contains("{schema}"))
+            .any(|a| a.contains(&token))
     }
 
     // -- output adapters ---------------------------------------------------
@@ -535,13 +541,22 @@ impl Agent {
 
     /// Gemini CLI nests its reason under error.message. Antigravity reports
     /// a string beside the terminal status. Neither is a typed JSONL event.
-    fn response_error<'a>(&self, objects: &'a [Value]) -> Option<&'a str> {
+    fn response_error(&self, objects: &[Value]) -> Option<String> {
         if self.spec.message_path.as_deref() != Some("response") {
             return None;
         }
-        let error = objects.last()?.get("error")?;
-        let reason = error.get("message").unwrap_or(error).as_str()?.trim();
-        (!reason.is_empty()).then_some(reason)
+        let last = objects.last()?;
+        if let Some(error) = last.get("error") {
+            let reason = error
+                .get("message")
+                .unwrap_or(error)
+                .as_str()
+                .map(str::trim);
+            if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+                return Some(reason.to_string());
+            }
+        }
+        denied_without_answering(last)
     }
 
     /// Why an event stream says it failed, in words rather than as JSON.
@@ -576,7 +591,7 @@ impl Agent {
             OutputMode::Json if self.reads_a_json_field() => {
                 let objects = json_objects(&out.stdout);
                 match self.response_error(&objects) {
-                    Some(reason) => vec![reason.to_string()],
+                    Some(reason) => vec![reason],
                     None => error_reasons(&objects),
                 }
             }
@@ -738,6 +753,10 @@ impl Agent {
             cwd: Some(cwd.display().to_string()),
             schema_file: schema_file.map(|p| p.display().to_string()),
             schema: schema.map(str::to_string),
+            git_dir: self
+                .uses_placeholder("git_dir", access)
+                .then(|| git_dir_outside(cwd))
+                .flatten(),
         };
         let argv = self.render_for(&values, access)?;
         // `check(false)` so the whole output is still in hand when the call
@@ -1495,6 +1514,9 @@ pub struct Placeholders {
     pub schema_file: Option<String>,
     /// The schema itself, for a CLI that takes it as an argument.
     pub schema: Option<String>,
+    /// The repository's git directory, set only when it lies outside `cwd`,
+    /// as a linked worktree's does. See `git_dir_outside`.
+    pub git_dir: Option<String>,
 }
 
 impl Placeholders {
@@ -1508,6 +1530,7 @@ impl Placeholders {
             "policy_file" => self.policy_file.as_deref(),
             "schema_file" => self.schema_file.as_deref(),
             "schema" => self.schema.as_deref(),
+            "git_dir" => self.git_dir.as_deref(),
             _ => None,
         };
         value.filter(|v| !v.is_empty())
@@ -1520,7 +1543,7 @@ impl Placeholders {
     /// copied verbatim, so a prompt that quotes `{model}` reaches the agent as
     /// written instead of being rewritten or dropping the argument.
     fn substitute(&self, arg: &str) -> Option<String> {
-        const KEYS: [&str; 8] = [
+        const KEYS: [&str; 9] = [
             "prompt",
             "system",
             "model",
@@ -1529,6 +1552,7 @@ impl Placeholders {
             "policy_file",
             "schema_file",
             "schema",
+            "git_dir",
         ];
         let mut out = String::with_capacity(arg.len());
         let mut rest = arg;
@@ -1553,6 +1577,32 @@ impl Placeholders {
         out.push_str(rest);
         Some(out)
     }
+}
+
+/// The repository's git directory, for a CLI confined to `cwd`, when it lies
+/// outside it.
+///
+/// A linked worktree keeps its objects, refs, and its own HEAD under the main
+/// checkout's git directory. A CLI that sandboxes its shell to the working
+/// directory cannot see them there, so every git command it runs fails with
+/// "not a git repository" and a review has nothing to read. In the main
+/// checkout the directory is already inside, so this is unset and the group
+/// that uses it drops out.
+///
+/// The value is inserted verbatim, and the preset that takes it writes it into
+/// a JSON string. A path that would need escaping there is left unset rather
+/// than passed broken, which leaves the call as it was without it.
+fn git_dir_outside(cwd: &Path) -> Option<String> {
+    let git_dir = crate::repo::common_git_dir(cwd).ok()?;
+    let here = std::fs::canonicalize(cwd).ok()?;
+    if git_dir.starts_with(&here) {
+        return None;
+    }
+    let text = git_dir.to_str()?;
+    let plain = !text
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control());
+    plain.then(|| text.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,6 +1691,46 @@ fn error_reasons(events: &[Value]) -> Vec<String> {
         }
     }
     reasons
+}
+
+/// Why an Antigravity call came back with nothing to read.
+///
+/// A headless call cannot ask for a permission, so `agy` refuses it, cancels
+/// the turn, and still exits zero with a SUCCESS status and an empty response.
+/// What it refused is in `denied_actions`. Without this the call read as an
+/// answer with no JSON in it, which named nothing and sent the same refusal
+/// back for a retry. A response that is not empty is still an answer, since
+/// the model may have found another way after the refusal.
+fn denied_without_answering(object: &Value) -> Option<String> {
+    let answered = object
+        .get("response")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    if answered {
+        return None;
+    }
+    let mut denied: Vec<&str> = Vec::new();
+    for action in object.get("denied_actions")?.as_array()? {
+        let name = action
+            .get("action")
+            .or_else(|| action.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
+            if !denied.contains(&name) {
+                denied.push(name);
+            }
+        }
+    }
+    if denied.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "it stopped without answering after it was refused {}, which a headless call cannot \
+         ask permission for",
+        denied.join(", ")
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2204,6 +2294,47 @@ mod tests {
         }
     }
 
+    /// What Antigravity printed for a review in a linked worktree: the model
+    /// asked to read a file headless mode cannot approve, the turn was
+    /// cancelled, and the CLI still exited zero with SUCCESS.
+    const AGY_DENIED: &str = r#"{"conversation_id":"8c275c24","status":"SUCCESS","response":"","duration_seconds":13.9,"num_turns":1,"usage":{"input_tokens":16157,"output_tokens":718,"total_tokens":16875},"denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"read_file","display_name":"ReadFile"}]}"#;
+
+    #[test]
+    fn an_empty_answer_after_a_refused_permission_is_a_failed_call_naming_it() {
+        let agent = json_agent(Some("response"));
+        let err = agent.extract(AGY_DENIED).unwrap_err();
+        assert_eq!(ErrorKind::CallFailed, err.kind());
+        let text = err.message();
+        assert!(text.contains("refused read_file,"), "{text}");
+        assert_eq!(1, text.matches("read_file").count(), "named once: {text}");
+        assert!(text.contains("headless"), "{text}");
+        let failed = agent.call_failure(&["agy".into()], &failed(AGY_DENIED, ""));
+        assert!(failed.message().contains("refused read_file"), "{failed}");
+    }
+
+    /// A refusal the model worked around is not a failure: it answered.
+    #[test]
+    fn an_answer_given_despite_a_refused_permission_is_still_the_answer() {
+        let answered = AGY_DENIED.replace(r#""response":"""#, r#""response":"{\"ok\":true}""#);
+        assert_eq!(
+            r#"{"ok":true}"#,
+            json_agent(Some("response")).extract(&answered).unwrap()
+        );
+    }
+
+    /// An empty answer with nothing refused is left for the parser to call
+    /// unusable, as before.
+    #[test]
+    fn an_empty_answer_with_nothing_refused_is_still_just_empty() {
+        let agent = json_agent(Some("response"));
+        for output in [
+            r#"{"status":"SUCCESS","response":""}"#,
+            r#"{"status":"SUCCESS","response":"","denied_actions":[]}"#,
+        ] {
+            assert_eq!("", agent.extract(output).unwrap(), "{output}");
+        }
+    }
+
     #[test]
     fn dig_walks_a_dotted_path() {
         let v: Value = serde_json::from_str(r#"{"a":{"b":{"c":1}}}"#).unwrap();
@@ -2733,6 +2864,89 @@ mod tests {
         );
         let marker = std::fs::read(linked.join(".git")).unwrap();
         (root, main, linked, marker)
+    }
+
+    // -- {git_dir} -------------------------------------------------------
+
+    #[test]
+    fn git_dir_is_the_main_checkouts_git_directory_only_from_a_linked_worktree() {
+        let (root, main, linked, _) = linked_worktree("git-dir-outside");
+        let expected = std::fs::canonicalize(main.join(".git")).unwrap();
+        assert_eq!(
+            Some(expected.display().to_string()),
+            git_dir_outside(&linked)
+        );
+        assert_eq!(
+            None,
+            git_dir_outside(&main),
+            "already inside the main checkout"
+        );
+        assert_eq!(None, git_dir_outside(&root), "not a repository");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The preset writes it into a JSON string, so a path that would need
+    /// escaping there is left out rather than passed broken.
+    #[test]
+    fn a_git_dir_that_would_need_escaping_is_left_unset() {
+        let (root, _, linked, _) = linked_worktree("git-dir-\"quoted\"");
+        assert_eq!(None, git_dir_outside(&linked));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Filled by the call itself, from the directory the call runs in.
+    #[test]
+    fn a_call_from_a_linked_worktree_is_given_the_git_dir() {
+        let (root, main, linked, _) = linked_worktree("git-dir-call");
+        let mut spec = spec(vec![
+            one("sh"),
+            one("-c"),
+            one("printf 'dir=%s' \"$1\""),
+            one("sh"),
+            group(&["{git_dir}"]),
+        ]);
+        spec.name = "echo".into();
+        let agent = Agent::with_bin(spec, "/bin/sh");
+        let expected = std::fs::canonicalize(main.join(".git")).unwrap();
+        assert_eq!(
+            format!("dir={}", expected.display()),
+            agent.ask("hi", &linked, &Effort::default()).unwrap()
+        );
+        assert_eq!("dir=", agent.ask("hi", &main, &Effort::default()).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The shipped preset grants the git directory read only, and only when
+    /// there is one to grant.
+    #[test]
+    fn the_antigravity_preset_grants_a_linked_worktrees_git_dir_read_only() {
+        let raw = crate::config::load_preset("gemini-agy").unwrap();
+        let table = raw.as_table().cloned().unwrap();
+        let mut spec: AgentSpec = toml::Value::Table(table).try_into().unwrap();
+        spec.name = "gemini-agy".into();
+        let agent = Agent::with_bin(spec, "/b/agy");
+        let with = Placeholders {
+            prompt: Some("p".into()),
+            git_dir: Some("/r/.git".into()),
+            ..Default::default()
+        };
+        let argv = agent.render(&with).unwrap();
+        let at = argv
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings");
+        let settings: Value = serde_json::from_str(&argv[at + 1]).unwrap();
+        assert_eq!(
+            serde_json::json!({"permissions": {"allow": ["read_file(/r/.git)"]}}),
+            settings
+        );
+        assert!(!argv.iter().any(|a| a == "--add-dir"), "writable: {argv:?}");
+        let without = Placeholders {
+            prompt: Some("p".into()),
+            ..Default::default()
+        };
+        let argv = agent.render(&without).unwrap();
+        assert!(!argv.iter().any(|a| a == "--settings"), "{argv:?}");
     }
 
     #[test]

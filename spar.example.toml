@@ -109,6 +109,10 @@ effort = "high"         # high | ultra | max | xhigh | medium | low | minimal |
 #   timeout = 7200            # a slow model on a large repo
 #
 # Placeholders: {prompt} {system} {model} {effort} {cwd} {schema} {schema_file}
+# {policy_file} {git_dir}. {git_dir} is the repository's git directory when a
+# call runs in a linked worktree, where it lies outside the working directory,
+# and unset otherwise. A CLI that sandboxes its shell to the working directory
+# needs it to run git there.
 # Use { edit = ["--approval-mode", "auto_edit"] } inside a command template
 # for arguments that should only be present when Spar requests edits.
 #

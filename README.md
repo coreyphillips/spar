@@ -1758,6 +1758,18 @@ allows common forms of `git diff`, `git show`, `git log`, and `git status`
 for inspection. Other commands depend on your CLI's permissions. Use the
 loop's `check` setting to run your test command after edits.
 
+A linked worktree keeps its git data in the main checkout's `.git`, outside
+the folder Antigravity works in, where its terminal sandbox cannot see it.
+For a call in a worktree, `gemini-agy` passes `--settings` with a
+`read_file` grant for that directory, which mounts it read only. Git commands
+work and the repository's refs, config, and hooks stay out of reach.
+`--settings` overrides the same keys in Antigravity's own `settings.json` for
+that call, so a `permissions` block kept there does not apply to it. Calls in
+the main checkout pass nothing extra. Headless Antigravity cannot ask for a
+permission, so it refuses the action, cancels the turn, and still exits zero
+with an empty response. Spar reports that as a failed call naming what was
+refused, rather than as an answer with no JSON in it.
+
 ## Pairing other agents
 
 An agent is a command template plus an output adapter. Presets ship for
@@ -1773,9 +1785,15 @@ output  = "text"            # text | jsonl | json
 ```
 
 Placeholders: `{prompt}` `{system}` `{model}` `{effort}` `{cwd}` `{schema}`
-`{schema_file}` `{policy_file}`. For a CLI that reads a TOML tool policy,
-set `policy` to its contents. Spar writes it to a temporary file for the
-duration of the call and passes its path through `{policy_file}`.
+`{schema_file}` `{policy_file}` `{git_dir}`. For a CLI that reads a TOML tool
+policy, set `policy` to its contents. Spar writes it to a temporary file for
+the duration of the call and passes its path through `{policy_file}`.
+
+`{git_dir}` is the repository's git directory when the call runs in a linked
+worktree, whose git data lives outside it. It is unset in the main checkout,
+where that directory is already inside, so its group drops out. Use it to let
+a CLI that sandboxes its shell to the working directory read the repository.
+A path that would need escaping in a JSON or TOML string is left unset.
 
 An argument group whose placeholder is unset is dropped whole, so omitting
 `model` drops the `-m` flag rather than passing an empty string.

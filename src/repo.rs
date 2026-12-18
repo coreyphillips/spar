@@ -10246,7 +10246,7 @@ fn collect_reflog_commits(cwd: &Path, path: &Path, commits: &mut BTreeSet<String
     Ok(true)
 }
 
-fn common_git_dir(cwd: &Path) -> Result<PathBuf> {
+pub(crate) fn common_git_dir(cwd: &Path) -> Result<PathBuf> {
     let raw = run_git_text(cwd, &["rev-parse", "--git-common-dir"])?;
     let path = PathBuf::from(raw.trim());
     let path = if path.is_absolute() {

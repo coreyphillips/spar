@@ -5,6 +5,12 @@ command = [
   ["--model", "{model}"],
   ["--effort", "{effort}"],
   { edit = ["--mode", "accept-edits"] },
+  # A linked worktree keeps its git data outside the workspace, where the
+  # terminal sandbox cannot see it, so every git command fails and the model
+  # stops on the permission it cannot ask for. A read_file grant mounts that
+  # directory read only. --add-dir would mount it writable. Unset, and so
+  # dropped, in the main checkout.
+  ["--settings", '{"permissions":{"allow":["read_file({git_dir})"]}}'],
   ["--json-schema", "{schema}"],
   "--output-format", "json",
   "-p", "{prompt}",

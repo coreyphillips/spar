@@ -933,6 +933,10 @@ impl Agent {
         for attempt in 1..=ATTEMPTS {
             let asked = match &last {
                 None => prompt.to_string(),
+                // No answer arrived, so there is nothing to correct. Handing
+                // the CLI's reason back put a policy refusal inside the very
+                // request the policy was about to judge again.
+                Some(e) if e.kind() == ErrorKind::CallFailed => prompt.to_string(),
                 Some(e) => format!(
                     "{prompt}\n\nYour previous answer could not be used: {}\nReturn the whole \
                      object this time, exactly matching the schema, and nothing else.",
@@ -973,7 +977,7 @@ impl Agent {
             }
         }
         Err(spar_err!(
-            "agent '{}' returned an unusable answer twice: {}",
+            "agent '{}' was asked twice and gave no usable answer: {}",
             self.spec.name,
             last.expect("at least one attempt").message()
         ))
@@ -3735,6 +3739,56 @@ mod tests {
             .expect_err("nothing answers");
         assert!(err.message().contains("twice"), "{err}");
         assert_eq!(2, counted(&path));
+    }
+
+    /// Asks an agent that records each prompt it is given and answers with
+    /// `first` the first time and `{}` after that. Returns the two prompts.
+    fn prompts_across_a_retry(name: &str, first: &str) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!("spar-prompts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = format!(
+            "cd '{}'; if [ -e 1 ]; then printf %s \"$1\" > 2; echo '{{}}'; \
+             else printf %s \"$1\" > 1; {first}; fi",
+            dir.display()
+        );
+        let mut spec = shell("solo", &line);
+        spec.command.extend([one("sh"), one("{prompt}")]);
+        Agent::with_bin(spec, "/bin/sh")
+            .ask_json::<Value>(
+                "the question",
+                &serde_json::json!({"type": "object"}),
+                Path::new("."),
+                &Effort::default(),
+            )
+            .expect("the retry answers");
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        let prompts = (read("1"), read("2"));
+        let _ = std::fs::remove_dir_all(&dir);
+        prompts
+    }
+
+    /// A refused review was asked again with "flagged for possible
+    /// cybersecurity risk" at the end of its prompt, as though the refusal had
+    /// been an answer of the wrong shape.
+    #[test]
+    fn a_failed_call_is_asked_again_without_the_failure_in_the_prompt() {
+        let (first, second) =
+            prompts_across_a_retry("refused", "echo flagged for risk >&2; exit 1");
+        assert!(first.contains("the question"), "{first}");
+        assert!(second.contains("the question"), "{second}");
+        assert!(!second.contains("flagged for risk"), "{second}");
+        assert!(!second.contains("Your previous answer"), "{second}");
+    }
+
+    #[test]
+    fn an_unusable_answer_is_handed_back_with_the_complaint() {
+        let (first, second) = prompts_across_a_retry("malformed", "echo not json at all");
+        assert!(!first.contains("Your previous answer"), "{first}");
+        assert!(
+            second.contains("Your previous answer could not be used: "),
+            "{second}"
+        );
     }
 
     /// The retry that must survive. An answer that arrived and could not be

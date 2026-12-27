@@ -1944,7 +1944,9 @@ CLI is a different question while the same one twice is the same refusal at
 full price. What still earns a second ask is an answer that arrived and could
 not be parsed, which is what the retry was always for and which a model
 corrects readily when handed the parser's complaint. With no fallback
-configured the retry is the only thing left, so it happens either way.
+configured the retry is the only thing left, so it happens either way. A call
+that failed outright is asked the original question again, without the failure
+added to it, since there is no answer to correct.
 
 The scheduled effort is not passed on, because effort words are each CLI's own
 vocabulary; the fallback uses whatever its own block asked for.
@@ -2169,6 +2171,10 @@ and the preset looks in both. Those are only entries in the preset's
 `search_paths`, not assumptions: PATH wins, `SPAR_CODEX_BIN` overrides
 everything, and a miss reports every location tried rather than degrading
 quietly.
+
+The preset passes effort as `--effort`, which needs codex 0.180.0 or later. An
+older codex rejects the flag, so update it, or override the preset's `command`
+with `["-c", "model_reasoning_effort={effort}"]` in its place.
 
 Triage runs both agents concurrently in the repo root. They are told to read
 only, but they are real agent CLIs with write permissions. Commit or stash

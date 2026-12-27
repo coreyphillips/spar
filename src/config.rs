@@ -1610,6 +1610,21 @@ model = "gpt-5.6-sol"
         assert!(!spec.message_match.is_empty());
     }
 
+    /// codex 0.180.0 deprecated `-c model_reasoning_effort=...` for a flag of
+    /// its own, and warns on every call that still uses it.
+    #[test]
+    fn codex_preset_passes_effort_as_its_own_flag() {
+        let spec = build_spec(
+            "codex",
+            &parse_document("preset = \"codex\"", "test").unwrap(),
+        )
+        .unwrap();
+        assert!(spec.command.contains(&CommandPart::Group(vec![
+            "--effort".into(),
+            "{effort}".into()
+        ])));
+    }
+
     /// Grok Build's json output is one pretty object, so the preset needs the
     /// field, and its prompt has to be the value of `-p` rather than a stray
     /// positional the CLI would join onto it.

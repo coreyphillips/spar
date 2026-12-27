@@ -3,11 +3,15 @@
 # Note: `codex exec review` is deliberately not used. It refuses a custom prompt
 # alongside --base and returns prose regardless of --output-schema, so it cannot
 # produce a machine-checkable verdict.
+#
+# --effort needs codex 0.180.0 or later. The older spelling, -c
+# model_reasoning_effort=..., still works there but is deprecated and prints a
+# warning on every call.
 command = [
   "codex", "exec", "--json", "--skip-git-repo-check",
   ["-s", "workspace-write"],
   ["-m", "{model}"],
-  ["-c", "model_reasoning_effort={effort}"],
+  ["--effort", "{effort}"],
   ["-C", "{cwd}"],
   ["--output-schema", "{schema_file}"],
   "--", "{prompt}",
@@ -44,7 +48,7 @@ search_paths = [
 # different pool than the model that just hit it.
 models = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-pro", "gpt-5.5", "gpt-5.3-codex-spark"]
 efforts = ["high", "ultra", "max", "xhigh", "medium", "low", "minimal", "none"]
-options_note = "Codex lists neither set in its help. ~/.codex/models_cache.json is what your account is currently offered, and effort is passed through as -c model_reasoning_effort=..."
+options_note = "Codex lists neither set in its help. ~/.codex/models_cache.json is what your account is currently offered, and effort is passed through as --effort"
 
 [message_match]
 type = "item.completed"
